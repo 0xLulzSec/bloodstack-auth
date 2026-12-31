@@ -1,0 +1,6 @@
+Package {
+    name: "bloodstack_auth"
+    version: "0.1.0"
+    entry: "bloodstack_auth.main"
+    caps: [.Stdio, .Random]
+}
