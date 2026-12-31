@@ -536,6 +536,11 @@ priv fn origin_error(origin: str, rp_id: str) -> str {
 }
 
 pub struct WebAuthnCeremony {
+    // "registration" or "authentication", fixed when the ceremony
+    // is created. Options generation and verification refuse the
+    // other purpose, so a challenge issued to register a passkey
+    // can never be spent as a sign-in assertion or vice versa.
+    pub purpose: str
     pub challenge: Vec<u8>
     pub rp_id: str
     pub origins: Vec<str>
@@ -546,7 +551,10 @@ pub struct WebAuthnCeremony {
 // Builds the server-side ceremony record. Store it bound to the
 // browser session, use it once, then discard it: this package
 // cannot enforce single use on the caller's store.
-pub fn webauthn_ceremony(challenge: Vec<u8>, rp_id: str, origins: Vec<str>, now: i64, ttl_seconds: i64, require_user_verification: bool) -> Result<WebAuthnCeremony, str> {
+pub fn webauthn_ceremony(purpose: str, challenge: Vec<u8>, rp_id: str, origins: Vec<str>, now: i64, ttl_seconds: i64, require_user_verification: bool) -> Result<WebAuthnCeremony, str> {
+    if purpose != "registration" && purpose != "authentication" {
+        return .Err("ceremony purpose must be registration or authentication")
+    }
     if challenge.len() < 16 || challenge.len() > 64 {
         return .Err("challenge must be 16 to 64 bytes")
     }
@@ -575,6 +583,7 @@ pub fn webauthn_ceremony(challenge: Vec<u8>, rp_id: str, origins: Vec<str>, now:
     e = ttl_error(ttl_seconds, 30, 900)
     if !e.is_empty() { return .Err(e) }
     .Ok(WebAuthnCeremony {
+        purpose: purpose.clone(),
         challenge: challenge.clone(),
         rp_id: rp_id.clone(),
         origins: origins.clone(),
@@ -585,6 +594,13 @@ pub fn webauthn_ceremony(challenge: Vec<u8>, rp_id: str, origins: Vec<str>, now:
 
 pub fn new_webauthn_challenge() -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
     secure_random_bytes(32)?
+}
+
+priv fn ceremony_purpose_error(ceremony: WebAuthnCeremony, purpose: str) -> str {
+    if ceremony.purpose != purpose {
+        return "ceremony purpose does not match this operation"
+    }
+    ""
 }
 
 priv fn ceremony_live_error(ceremony: WebAuthnCeremony, now: i64) -> str {
@@ -629,6 +645,8 @@ priv fn timeout_error(timeout_ms: i64) -> str {
 // RS256 family, in that preference order: every advertised alg is
 // one this package can verify later.
 pub fn webauthn_registration_options_json(ceremony: WebAuthnCeremony, rp_name: str, user_id: Vec<u8>, user_name: str, user_display_name: str, timeout_ms: i64, exclude_credential_ids: Vec<Vec<u8>>, attestation: str) -> Result<str, str> {
+    let pe = ceremony_purpose_error(ceremony, "registration")
+    if !pe.is_empty() { return .Err(pe) }
     if rp_name.is_empty() || rp_name.len() > 128 || has_control(rp_name) {
         return .Err("rp name is malformed")
     }
@@ -658,6 +676,8 @@ pub fn webauthn_registration_options_json(ceremony: WebAuthnCeremony, rp_name: s
 }
 
 pub fn webauthn_authentication_options_json(ceremony: WebAuthnCeremony, timeout_ms: i64, allow_credential_ids: Vec<Vec<u8>>) -> Result<str, str> {
+    let pe = ceremony_purpose_error(ceremony, "authentication")
+    if !pe.is_empty() { return .Err(pe) }
     let e = timeout_error(timeout_ms)
     if !e.is_empty() { return .Err(e) }
     let allow_r = credential_id_list_json(allow_credential_ids)
@@ -956,6 +976,8 @@ pub struct RegisteredCredential {
 // field of RegisteredCredential bound to the user account, and
 // refuse a credential_id that is already registered to anyone.
 pub fn verify_webauthn_registration(ceremony: WebAuthnCeremony, client_data_json: Vec<u8>, attestation_object: Vec<u8>, now: i64, allowed_attestation_formats: Vec<str>) -> Result<RegisteredCredential, str> {
+    let pe = ceremony_purpose_error(ceremony, "registration")
+    if !pe.is_empty() { return .Err(pe) }
     let e = ceremony_live_error(ceremony, now)
     if !e.is_empty() { return .Err(e) }
     if allowed_attestation_formats.is_empty() {
@@ -1123,6 +1145,8 @@ pub struct AuthenticationResult {
 // authenticator. Synced passkeys commonly report zero forever,
 // which is accepted only when the stored count is also zero.
 pub fn verify_webauthn_authentication(ceremony: WebAuthnCeremony, stored: StoredCredential, presented_credential_id: Vec<u8>, client_data_json: Vec<u8>, authenticator_data: Vec<u8>, signature: Vec<u8>, presented_user_handle: Vec<u8>, now: i64) -> Result<AuthenticationResult, str> {
+    let pe = ceremony_purpose_error(ceremony, "authentication")
+    if !pe.is_empty() { return .Err(pe) }
     let e = ceremony_live_error(ceremony, now)
     if !e.is_empty() { return .Err(e) }
     if stored.credential_id.is_empty() || stored.credential_id.len() > 1023 {

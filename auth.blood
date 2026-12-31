@@ -380,6 +380,14 @@ priv fn json_i64_field(json: str, keys: Vec<str>, key: str, required: bool) -> R
     .Ok(v)
 }
 
+priv fn json_bool_field(json: str, keys: Vec<str>, key: str) -> Result<Option<bool>, str> {
+    if !keys.contains(key) { return .Ok(.None) }
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let v = (try cur.opt_bool(key)).ok() ?? .None
+    if v is .None { return .Err("json field must be a boolean: ${key}") }
+    .Ok(v)
+}
+
 priv fn json_str_array_field(json: str, keys: Vec<str>, key: str) -> Result<Option<Vec<str>>, str> {
     if !keys.contains(key) { return .Ok(.None) }
     let cur = std.json.Cursor.new(bytes_of(json))
@@ -420,6 +428,12 @@ priv fn opt_str(json: str, keys: Vec<str>, key: str) -> Result<str, str> {
 // ---------- OAuth 2.0 authorization code + PKCE ----------
 
 pub struct Client {
+    // The expected issuer this client is bound to. Required:
+    // begin_auth copies it into PendingAuth so a callback or code
+    // exchange for one provider can never be replayed at another
+    // (mix-up defence). client_from_discovery fills it from the
+    // pinned discovery document; manual clients set it explicitly.
+    pub issuer: str
     pub authorization_endpoint: str
     pub token_endpoint: str
     pub client_id: str
@@ -432,6 +446,7 @@ pub struct Client {
 
 pub fn Client.new(authorization_endpoint: str, token_endpoint: str, client_id: str, redirect_uri: str) -> Client {
     Client {
+        issuer: "",
         authorization_endpoint: authorization_endpoint.clone(),
         token_endpoint: token_endpoint.clone(),
         client_id: client_id.clone(),
@@ -470,7 +485,9 @@ priv fn scope_error(scopes: Vec<str>) -> str {
 }
 
 priv fn client_error(c: Client) -> str {
-    let e = secure_url_error(c.authorization_endpoint, true)
+    let e = secure_url_error(c.issuer, false)
+    if !e.is_empty() { return "issuer: ${e}" }
+    e = secure_url_error(c.authorization_endpoint, true)
     if !e.is_empty() { return "authorization_endpoint: ${e}" }
     e = secure_url_error(c.token_endpoint, true)
     if !e.is_empty() { return "token_endpoint: ${e}" }
@@ -533,6 +550,13 @@ pub fn pkce_verify_s256(verifier: str, challenge: str) -> bool {
 }
 
 pub struct PendingAuth {
+    // Issuer, client, and redirect URI the request was begun for.
+    // parse_callback checks a presented RFC 9207 iss parameter
+    // against issuer, and token_request_pending refuses to exchange
+    // the code through any other client configuration.
+    pub issuer: str
+    pub client_id: str
+    pub redirect_uri: str
     pub url: str
     pub state: str
     pub nonce: str
@@ -621,6 +645,9 @@ pub fn begin_auth(c: Client, state_entropy: Vec<u8>, nonce_entropy: Vec<u8>, ver
         url.push(percent_encode(c.login_hint))
     }
     .Ok(PendingAuth {
+        issuer: c.issuer.clone(),
+        client_id: c.client_id.clone(),
+        redirect_uri: c.redirect_uri.clone(),
         url: url,
         state: state,
         nonce: nonce,
@@ -701,6 +728,21 @@ pub fn parse_callback(query_or_url: str, pending: PendingAuth, now: i64) -> Resu
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
+    // RFC 9207: when the provider returns iss, it must be the
+    // issuer this pending request was begun for, in constant time.
+    // An iss presented against an unbound pending record (empty
+    // issuer, e.g. hand-constructed) is refused, never ignored.
+    let presented_iss = params.lookup("iss") ?? ""
+    if params.contains("iss") {
+        if pending.issuer.is_empty()
+            || !constant_time_eq_str(presented_iss, pending.issuer) {
+            return .Err("callback issuer does not match the pending request")
+        }
+    }
+    if pending.issuer.is_empty() || pending.client_id.is_empty()
+        || pending.redirect_uri.is_empty() {
+        return .Err("pending request is not bound to an issuer")
+    }
     let state = params.lookup("state") ?? ""
     if state.is_empty() || !constant_time_eq_str(state, pending.state) {
         return .Err("state does not match")
@@ -775,6 +817,22 @@ pub fn token_request(c: Client, code: str, code_verifier: str) -> Result<HttpReq
     body.push("&code_verifier=")
     body.push(form_encode(code_verifier))
     .Ok(form_request(c.token_endpoint, c, body))
+}
+
+// Builds the code-exchange request only when the client
+// configuration is exactly the one the pending request was begun
+// with: same issuer, client_id, and redirect_uri. Exchanging a
+// code obtained from one provider at another provider's token
+// endpoint (mix-up) is refused here instead of relying on the
+// caller to keep configurations apart.
+pub fn token_request_pending(c: Client, pending: PendingAuth, code: str) -> Result<HttpRequest, str> {
+    if pending.issuer.is_empty()
+        || !constant_time_eq_str(c.issuer, pending.issuer)
+        || c.client_id != pending.client_id
+        || c.redirect_uri != pending.redirect_uri {
+        return .Err("client does not match the pending request issuer binding")
+    }
+    token_request(c, code, pending.code_verifier)
 }
 
 pub fn refresh_request(c: Client, refresh_token: str, scope: str) -> Result<HttpRequest, str> {
@@ -924,8 +982,134 @@ pub fn tokens_expired(t: Tokens, now: i64, skew_seconds: i64) -> bool {
 
 // ---------- OpenID Connect discovery ----------
 
+
+// Host of an already secure_url_error-validated URL, lowercased,
+// without port or IPv6 brackets.
+priv fn discovery_host(url: str) -> str {
+    let scheme_end = (try url.find("://")).ok()
+    if scheme_end is .None { return "" }
+    let se = scheme_end ?? 0
+    let rest = url[se + 3..url.len()]
+    let auth_end = rest.len()
+    let slash = (try rest.find("/")).ok()
+    if slash is .Some(idx) && idx < auth_end { auth_end = idx }
+    let quest = (try rest.find("?")).ok()
+    if quest is .Some(idx) && idx < auth_end { auth_end = idx }
+    let authority = rest[0..auth_end].clone()
+    if authority.starts_with("[") {
+        let close = (try authority.find("]")).ok()
+        if close is .None { return "" }
+        let ci = close ?? 0
+        return std.text.ascii_lower_str(authority[1..ci])
+    }
+    let colon = (try authority.find(":")).ok()
+    if colon is .Some(ci) {
+        return std.text.ascii_lower_str(authority[0..ci])
+    }
+    std.text.ascii_lower_str(authority)
+}
+
+priv fn hex_value(s: str) -> u64 {
+    // Caller guarantees 1-4 lowercase hex digits, or returns a
+    // sentinel above every range checked below.
+    if s.is_empty() || s.len() > 4 { return 65536 }
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let d: u64 = 0
+        if b >= 48 && b <= 57 { d = (b - 48).to_u64() }
+        else if b >= 97 && b <= 102 { d = (b - 87).to_u64() }
+        else { return 65536 }
+        v = v * 16 + d
+        i = i + 1
+    }
+    v
+}
+
+// Discovery documents and the issuer URL are fetched server-side,
+// so their hosts must be public: a document (or a tenant-supplied
+// issuer) pointing at loopback, private, link-local (cloud
+// metadata), CGNAT, multicast, or reserved addresses is an SSRF
+// vector and is refused here. Only literal hosts can be judged in
+// a parser; the fetching caller must still resolve DNS and refuse
+// private answers (rebinding) at fetch time. Redirect URIs and
+// WebAuthn origins keep the loopback development exception: the
+// browser, not this server, connects to those.
+priv fn public_discovery_host_error(url: str) -> str {
+    let host = discovery_host(url)
+    if host.is_empty() { return "url has no host" }
+    if host == "localhost" || host.ends_with(".localhost")
+        || host.ends_with(".local") || host.ends_with(".internal")
+        || host.ends_with(".home.arpa") {
+        return "discovery host must be a public host"
+    }
+    if host.contains(":") {
+        // IPv6 literal. Embedded IPv4 (mapped/compatible forms)
+        // and every non-global range are refused.
+        if host.contains(".") { return "discovery host must be a public host" }
+        let i: u64 = 0
+        loop {
+            if i >= host.len() { break }
+            let b = host.byte(i)
+            let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || b == 58
+            if !ok { return "url host is malformed" }
+            i = i + 1
+        }
+        if host.starts_with(":") { return "discovery host must be a public host" }
+        let parts = host.split(":")
+        let first = hex_value(parts[0])
+        if first >= 65536 { return "url host is malformed" }
+        if first >= 65152 && first <= 65215 { return "discovery host must be a public host" }
+        if first >= 64512 && first <= 65023 { return "discovery host must be a public host" }
+        if first >= 65280 { return "discovery host must be a public host" }
+        if first == 8193 && parts.len() > 1 && hex_value(parts[1]) == 3512 {
+            return "discovery host must be a public host"
+        }
+        return ""
+    }
+    // Non-canonical numeric forms some resolvers accept as IPv4
+    // (single integer, hex, short dotted) are refused outright.
+    if host.starts_with("0x") { return "discovery host must be a public host" }
+    let numeric = true
+    let i: u64 = 0
+    loop {
+        if i >= host.len() { break }
+        let b = host.byte(i)
+        if !((b >= 48 && b <= 57) || b == 46) { numeric = false }
+        i = i + 1
+    }
+    if !numeric { return "" }
+    let parts = host.split(".")
+    if parts.len() != 4 { return "discovery host must be a public host" }
+    let octets = Vec.new<u64>()
+    for part in parts {
+        if part.is_empty() || part.len() > 3 { return "discovery host must be a public host" }
+        if part.len() > 1 && part.starts_with("0") {
+            return "discovery host must be a public host"
+        }
+        let v = std.num.parse_u64(part) ?? 256
+        if v > 255 || "${v}" != part { return "discovery host must be a public host" }
+        octets.push(v)
+    }
+    let a = octets[0]
+    let b = octets[1]
+    if a == 0 || a == 10 || a == 127 || a >= 224 { return "discovery host must be a public host" }
+    if a == 169 && b == 254 { return "discovery host must be a public host" }
+    if a == 172 && b >= 16 && b <= 31 { return "discovery host must be a public host" }
+    if a == 192 && b == 168 { return "discovery host must be a public host" }
+    if a == 192 && b == 0 { return "discovery host must be a public host" }
+    if a == 198 && (b == 18 || b == 19 || b == 51) { return "discovery host must be a public host" }
+    if a == 203 && b == 0 { return "discovery host must be a public host" }
+    if a == 100 && b >= 64 && b <= 127 { return "discovery host must be a public host" }
+    ""
+}
+
 pub fn discovery_url(issuer: str) -> Result<str, str> {
     let e = secure_url_error(issuer, false)
+    if !e.is_empty() { return .Err("issuer: ${e}") }
+    e = public_discovery_host_error(issuer)
     if !e.is_empty() { return .Err("issuer: ${e}") }
     let base = issuer.clone()
     loop {
@@ -961,6 +1145,8 @@ priv fn discovery_endpoint(json: str, keys: Vec<str>, key: str, required: bool) 
     }
     let e = secure_url_error(v, true)
     if !e.is_empty() { return .Err("${key}: ${e}") }
+    e = public_discovery_host_error(v)
+    if !e.is_empty() { return .Err("${key}: ${e}") }
     .Ok(v)
 }
 
@@ -980,6 +1166,8 @@ priv fn discovery_list(json: str, keys: Vec<str>, key: str) -> Result<Vec<str>, 
 // rotation signals from the provider, not per login.
 pub fn parse_discovery(json: str, expected_issuer: str) -> Result<Discovery, str> {
     let e = secure_url_error(expected_issuer, false)
+    if !e.is_empty() { return .Err("expected issuer: ${e}") }
+    e = public_discovery_host_error(expected_issuer)
     if !e.is_empty() { return .Err("expected issuer: ${e}") }
     e = json_object_error(json, 65536)
     if !e.is_empty() { return .Err(e) }
@@ -1078,6 +1266,7 @@ pub fn parse_discovery(json: str, expected_issuer: str) -> Result<Discovery, str
 
 pub fn client_from_discovery(d: Discovery, client_id: str, redirect_uri: str, client_secret: str, scopes: Vec<str>) -> Client {
     let c = Client.new(d.authorization_endpoint, d.token_endpoint, client_id, redirect_uri)
+    c.issuer = d.issuer.clone()
     c.client_secret = client_secret.clone()
     c.scopes = scopes.clone()
     c
@@ -1102,6 +1291,11 @@ pub struct Claims {
     pub nonce: str
     pub azp: str
     pub email: str
+    // True only when the provider asserted email_verified as the
+    // JSON boolean true. Absent or false means the email is an
+    // unverified claim and must not be used for account linking
+    // or recovery; a non-boolean value is refused outright.
+    pub email_verified: bool
     pub name: str
     pub raw: str
 }
@@ -1304,6 +1498,14 @@ priv fn claims_from_payload(payload_json: str, issuer: str, audience: str, nonce
     if email.len() > 320 || has_control(email) {
         return .Err("token email is malformed")
     }
+    let verified_r = json_bool_field(payload_json, keys, "email_verified")
+    let email_verified = match verified_r {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err(m),
+    }
+    if email_verified && email.is_empty() {
+        return .Err("token email_verified without an email")
+    }
     let name_r = opt_str(payload_json, keys, "name")
     let name = match name_r {
         .Ok(v) => v,
@@ -1323,6 +1525,7 @@ priv fn claims_from_payload(payload_json: str, issuer: str, audience: str, nonce
         nonce: claim_nonce,
         azp: azp,
         email: email,
+        email_verified: email_verified,
         name: name,
         raw: payload_json.clone(),
     })
@@ -1555,6 +1758,14 @@ pub fn parse_jwks(json: str) -> Result<Vec<Jwk>, str> {
             .Ok(v) => v,
             .Err(m) => return .Err(m),
         }
+        // A JWKS document is public by design, so a symmetric
+        // (oct) key in it is known to every reader and anyone
+        // could forge HS256 tokens with it. Refuse the whole
+        // document; HS256 stays available only through
+        // verify_id_token_hs256 with a caller-held secret.
+        if kty == "oct" {
+            return .Err("jwks must not contain symmetric oct keys")
+        }
         let kid_r = opt_str(entry_json, entry_keys, "kid")
         let kid = match kid_r {
             .Ok(v) => v,
@@ -1635,7 +1846,7 @@ pub fn parse_jwks(json: str) -> Result<Vec<Jwk>, str> {
 
 // Verifies an ID token against a parsed JWKS. The token must name
 // a kid, exactly one key may carry it, and the key type must match
-// the alg: oct for HS256, OKP Ed25519 for EdDSA, RSA for
+// the alg: OKP Ed25519 for EdDSA, RSA for
 // RS256/RS384/RS512, EC with the matching curve for
 // ES256/ES384/ES512. The alg allowlist is fixed here, never taken
 // from the token beyond selecting among these verifiers, so an
@@ -1651,7 +1862,10 @@ pub fn verify_id_token_jwks(token: str, keys: Vec<Jwk>, issuer: str, audience: s
     }
     let alg = parts.header.alg
     let info = jws_alg_info(alg)
-    if alg != "HS256" && alg != "EdDSA" && info[0].is_empty() {
+    if alg == "HS256" {
+        return .Err("HS256 is refused for JWKS verification: a public JWKS must not carry symmetric keys")
+    }
+    if alg != "EdDSA" && info[0].is_empty() {
         return .Err("unsupported id_token alg ${alg}")
     }
     if parts.header.kid.is_empty() {
@@ -1674,19 +1888,7 @@ pub fn verify_id_token_jwks(token: str, keys: Vec<Jwk>, issuer: str, audience: s
         return .Err("JWKS key alg does not match the token alg")
     }
     let signing_input = bytes_of(parts.signing_input)
-    if alg == "HS256" {
-        if key.kty != "oct" { return .Err("JWKS key type does not match HS256") }
-        let secret_r = b64url_decode(key.k)
-        let secret = match secret_r {
-            .Ok(v) => v,
-            .Err(m) => return .Err(m),
-        }
-        e = key_error(secret)
-        if !e.is_empty() { return .Err(e) }
-        if !hs256_signature_ok(parts, secret) {
-            return .Err("token signature does not verify")
-        }
-    } else if alg == "EdDSA" {
+    if alg == "EdDSA" {
         if key.kty != "OKP" || key.crv != "Ed25519" {
             return .Err("JWKS key type does not match EdDSA")
         }

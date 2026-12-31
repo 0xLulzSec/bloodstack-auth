@@ -88,36 +88,36 @@ test "fuzz jwt and xml parsers deterministic corpus" {
 
 test "negative webauthn assertion fails closed" {
     // Baseline valid assertion.
-    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Ok(_)
     // Tampered signature.
     let bad_sig = wa_hex(WA_SIG_ASSERT)
     bad_sig[0] = bad_sig[0] ^ 1
-    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         bad_sig, bytes_of("user-42"), NOW + 10) is .Err(_)
     // Tampered authenticator data: RP id hash byte flipped (wrong RP).
     let bad_rp = wa_hex(WA_AUTH_ASSERT)
     bad_rp[0] = bad_rp[0] ^ 1
-    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), bad_rp,
         wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
     // Wrong origin in client data.
     let wrong_origin = "{\"type\":\"webauthn.get\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"origin\":\"https://evil.example.com\",\"crossOrigin\":false}"
-    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
         wa_cred_id(), bytes_of(wrong_origin), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
     // Expired ceremony.
-    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 301) is .Err(_)
     // Replay: stored counter already at the presented counter, and
     // a stored counter ahead of the presented one.
-    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(7),
+    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(7),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
-    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(99),
+    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(99),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
 }

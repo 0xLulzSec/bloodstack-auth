@@ -5,6 +5,23 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## Unreleased
 
+- **Breaking: binding hardening.** `Client` gains a required
+  `issuer` (filled by `client_from_discovery`); `PendingAuth`
+  carries issuer/client_id/redirect_uri, `parse_callback` checks a
+  presented RFC 9207 `iss` against it, and the new
+  `token_request_pending` refuses code exchange through a different
+  configuration. Discovery issuers and endpoints must name public
+  hosts (private/loopback/link-local/CGNAT/reserved literals,
+  non-canonical numeric IPs, and local names are refused as SSRF).
+  `parse_jwks` refuses symmetric `oct` keys and
+  `verify_id_token_jwks` refuses HS256, since a public JWKS secret
+  lets anyone forge tokens. `Claims` gains `email_verified`
+  (strict JSON boolean; absent means unverified). WebAuthn
+  ceremonies take a purpose (`"registration"`/`"authentication"`)
+  as the first `webauthn_ceremony` argument and refuse cross-purpose
+  options/verification. CBOR boundary vectors (i64 extremes,
+  duplicate byte-string keys, truncated heads) are in the suite.
+
 - Unified crypto primitives: SHA-256, HMAC-SHA256, constant-time
   comparison, and operating-system randomness now have the one
   canonical implementation in `primitives.blood` (standard

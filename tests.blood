@@ -30,6 +30,7 @@ fn client() -> Client {
         "cid",
         "https://app.example.com/callback",
     )
+    c.issuer = ISSUER
     c.scopes = ["openid", "profile"]
     c
 }
@@ -39,6 +40,9 @@ fn pending() -> PendingAuth {
     match r {
         .Ok(v) => v,
         .Err(m) => PendingAuth {
+            issuer: "",
+            client_id: "",
+            redirect_uri: "",
             url: m,
             state: "",
             nonce: "",
@@ -320,13 +324,17 @@ test "eddsa id token verifies" {
 test "jwks verification" {
     let oct = b64url_encode(secret())
     let jwks = "{\"keys\":[{\"kty\":\"oct\",\"kid\":\"key-1\",\"alg\":\"HS256\",\"use\":\"sig\",\"k\":\"${oct}\"}]}"
-    let keys_r = parse_jwks(jwks)
-    assert keys_r is .Ok(v) && v.len() == 1
-    let keys = match keys_r { .Ok(v) => v, .Err(_) => Vec.new<Jwk>() }
+    // A JWKS is public: an oct key in it would let anyone forge
+    // HS256 tokens, so the document is refused as a whole.
+    assert parse_jwks(jwks) is .Err(_)
     let token = signed(payload(NOW + 3600, NOW - 10))
-    assert verify_id_token_jwks(token, keys, ISSUER, "cid", NONCE, NOW, 60) is .Ok(_)
+    // Even a hand-constructed oct Jwk cannot verify HS256 here;
+    // the same token still verifies with the caller-held secret.
+    let forged_keys = [Jwk { kid: "key-1", kty: "oct", alg: "HS256", key_use: "sig", crv: "", x: "", y: "", n: "", e: "", k: oct }]
+    assert verify_id_token_jwks(token, forged_keys, ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    assert verify_id_token_hs256(token, secret(), ISSUER, "cid", NONCE, NOW, 60) is .Ok(_)
     let wrong_kid = match sign_jwt_hs256(payload(NOW + 3600, NOW - 10), secret(), "key-2") { .Ok(v) => v, .Err(_) => "" }
-    assert verify_id_token_jwks(wrong_kid, keys, ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    assert verify_id_token_jwks(wrong_kid, forged_keys, ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
     let rsa_jwks = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"rsa-1\",\"alg\":\"RS256\",\"use\":\"sig\",\"n\":\"AQAB\",\"e\":\"AQAB\"}]}"
     let rsa_keys_r = parse_jwks(rsa_jwks)
     assert rsa_keys_r is .Ok(v) && v.len() == 1
@@ -336,7 +344,7 @@ test "jwks verification" {
     let rs_token = "${rs_header}.${body}.AAAA"
     let r = verify_id_token_jwks(rs_token, rsa_keys, ISSUER, "cid", NONCE, NOW, 60)
     assert r is .Err(_)
-    let dup_jwks = "{\"keys\":[{\"kty\":\"oct\",\"kid\":\"key-1\",\"k\":\"${oct}\"},{\"kty\":\"oct\",\"kid\":\"key-1\",\"k\":\"${oct}\"}]}"
+    let dup_jwks = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"key-1\",\"n\":\"AQAB\",\"e\":\"AQAB\"},{\"kty\":\"RSA\",\"kid\":\"key-1\",\"n\":\"AQAB\",\"e\":\"AQAB\"}]}"
     assert parse_jwks(dup_jwks) is .Err(_)
     assert parse_jwks("{\"keys\":[]}") is .Err(_)
 }
@@ -531,12 +539,13 @@ fn wa_cred_id() -> Vec<u8> {
     out
 }
 
-fn wa_ceremony() -> WebAuthnCeremony {
-    let r = webauthn_ceremony(
+fn wa_ceremony(purpose: str) -> WebAuthnCeremony {
+    let r = webauthn_ceremony(purpose,
         wa_challenge(), "example.com", ["https://example.com"], NOW, 300, true)
     match r {
         .Ok(v) => v,
         .Err(_) => WebAuthnCeremony {
+            purpose: "",
             challenge: Vec.new<u8>(),
             rp_id: "",
             origins: Vec.new<str>(),
@@ -614,107 +623,107 @@ test "cose key parsing" {
 }
 
 test "webauthn ceremony and options" {
-    assert webauthn_ceremony(wa_challenge(), "example.com",
+    assert webauthn_ceremony("registration", wa_challenge(), "example.com",
         ["https://app.example.com"], NOW, 300, true) is .Ok(_)
-    assert webauthn_ceremony(wa_challenge(), "example.com",
+    assert webauthn_ceremony("registration", wa_challenge(), "example.com",
         ["https://evil-example.com"], NOW, 300, true) is .Err(_)
-    assert webauthn_ceremony(wa_challenge(), "Example.com",
+    assert webauthn_ceremony("registration", wa_challenge(), "Example.com",
         ["https://example.com"], NOW, 300, true) is .Err(_)
-    assert webauthn_ceremony(bytes_of("short"), "example.com",
+    assert webauthn_ceremony("registration", bytes_of("short"), "example.com",
         ["https://example.com"], NOW, 300, true) is .Err(_)
-    assert webauthn_ceremony(wa_challenge(), "example.com",
+    assert webauthn_ceremony("registration", wa_challenge(), "example.com",
         ["http://example.com"], NOW, 300, true) is .Err(_)
-    assert webauthn_ceremony(wa_challenge(), "com",
+    assert webauthn_ceremony("registration", wa_challenge(), "com",
         ["https://example.com"], NOW, 300, true) is .Err(_)
-    assert webauthn_ceremony(wa_challenge(), "localhost",
+    assert webauthn_ceremony("registration", wa_challenge(), "localhost",
         ["http://localhost:3000"], NOW, 300, false) is .Ok(_)
-    let reg = webauthn_registration_options_json(wa_ceremony(), "Example",
+    let reg = webauthn_registration_options_json(wa_ceremony("registration"), "Example",
         bytes_of("user-42"), "user@example.com", "User", 60000,
         [wa_cred_id()], "none")
     assert reg is .Ok(v) && v.contains("\"alg\":-8")
         && v.contains("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
         && v.contains("EBESExQVFhcYGRobHB0eHw")
         && v.contains("\"userVerification\":\"required\"")
-    let auth = webauthn_authentication_options_json(wa_ceremony(), 60000, [wa_cred_id()])
+    let auth = webauthn_authentication_options_json(wa_ceremony("authentication"), 60000, [wa_cred_id()])
     assert auth is .Ok(v) && v.contains("\"rpId\":\"example.com\"")
-    assert webauthn_registration_options_json(wa_ceremony(), "Example",
+    assert webauthn_registration_options_json(wa_ceremony("registration"), "Example",
         bytes_of("user-42"), "u", "U", 60000, Vec.new<Vec<u8>>(), "bogus") is .Err(_)
 }
 
 test "webauthn registration none and packed" {
-    let none_r = verify_webauthn_registration(wa_ceremony(),
+    let none_r = verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_NONE), NOW + 10, ["none", "packed"])
     assert none_r is .Ok(v) && v.attestation_format == "none"
         && !v.attestation_verified && v.cose_key.alg == -8
         && v.credential_id.len() == 16 && v.sign_count == 0
         && v.backup_eligible && v.backup_state && v.user_verified
-    let packed_r = verify_webauthn_registration(wa_ceremony(),
+    let packed_r = verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_PACKED), NOW + 10, ["packed"])
     assert packed_r is .Ok(v) && v.attestation_verified
     // Policy refusal: packed not allowed.
-    assert verify_webauthn_registration(wa_ceremony(),
+    assert verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_PACKED), NOW + 10, ["none"]) is .Err(_)
     // x5c chain and other formats fail closed.
-    assert verify_webauthn_registration(wa_ceremony(),
+    assert verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_PACKED_X5C), NOW + 10, ["packed"]) is .Err(_)
-    assert verify_webauthn_registration(wa_ceremony(),
+    assert verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_TPM), NOW + 10, ["tpm"]) is .Err(_)
     // ES256 credential with an off-curve point is refused.
-    assert verify_webauthn_registration(wa_ceremony(),
+    assert verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_ES256), NOW + 10, ["none"]) is .Err(_)
 }
 
 test "webauthn registration refusals" {
     let wrong_challenge = "{\"type\":\"webauthn.create\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9\",\"origin\":\"https://example.com\",\"crossOrigin\":false}"
-    assert verify_webauthn_registration(wa_ceremony(),
+    assert verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(wrong_challenge), wa_hex(WA_ATT_NONE), NOW + 10, ["none"]) is .Err(_)
     let wrong_origin = "{\"type\":\"webauthn.create\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"origin\":\"https://evil.example.com\",\"crossOrigin\":false}"
-    assert verify_webauthn_registration(wa_ceremony(),
+    assert verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(wrong_origin), wa_hex(WA_ATT_NONE), NOW + 10, ["none"]) is .Err(_)
     let wrong_type = "{\"type\":\"webauthn.get\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"origin\":\"https://example.com\",\"crossOrigin\":false}"
-    assert verify_webauthn_registration(wa_ceremony(),
+    assert verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(wrong_type), wa_hex(WA_ATT_NONE), NOW + 10, ["none"]) is .Err(_)
     let cross = "{\"type\":\"webauthn.create\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"origin\":\"https://example.com\",\"crossOrigin\":true}"
-    assert verify_webauthn_registration(wa_ceremony(),
+    assert verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(cross), wa_hex(WA_ATT_NONE), NOW + 10, ["none"]) is .Err(_)
     // Expired ceremony.
-    assert verify_webauthn_registration(wa_ceremony(),
+    assert verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_NONE), NOW + 301, ["none"]) is .Err(_)
     // Tampered packed signature (last sig byte flipped in fixture copy).
     let tampered = wa_hex(WA_ATT_PACKED)
     tampered[80] = tampered[80] ^ 1
-    assert verify_webauthn_registration(wa_ceremony(),
+    assert verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(WA_CLIENT_CREATE), tampered, NOW + 10, ["packed"]) is .Err(_)
 }
 
 test "webauthn authentication eddsa" {
-    let r = verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+    let r = verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10)
     assert r is .Ok(v) && v.new_sign_count == 7 && v.user_verified
     // Counter must advance.
-    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(7),
+    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(7),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
     // Zero counter on both sides is accepted (synced passkey).
-    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT_ZERO),
         wa_hex(WA_SIG_ASSERT_ZERO), Vec.new<u8>(), NOW + 10) is .Ok(_)
     // Bad signature.
     let bad_sig = wa_hex(WA_SIG_ASSERT)
     bad_sig[63] = bad_sig[63] ^ 1
-    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         bad_sig, bytes_of("user-42"), NOW + 10) is .Err(_)
     // Wrong credential id and wrong user handle.
-    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
         ent(1), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
-    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_SIG_ASSERT), bytes_of("user-99"), NOW + 10) is .Err(_)
     // UV required by ceremony but assertion lacks it.
-    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT_NOUV),
         wa_hex(WA_SIG_ASSERT_NOUV), bytes_of("user-42"), NOW + 10) is .Err(_)
 }
@@ -1055,49 +1064,49 @@ fn wa_stored_cose(cose_hex: str) -> StoredCredential {
 }
 
 test "webauthn es256 registration and authentication" {
-    let none_r = verify_webauthn_registration(wa_ceremony(),
+    let none_r = verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_NONE_ES256), NOW + 10, ["none", "packed"])
     assert none_r is .Ok(v) && v.cose_key.alg == -7 && !v.attestation_verified
-    let packed_r = verify_webauthn_registration(wa_ceremony(),
+    let packed_r = verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_PACKED_ES256), NOW + 10, ["packed"])
     assert packed_r is .Ok(v) && v.attestation_verified
     let tampered = wa_hex(WA_ATT_PACKED_ES256)
     tampered[90] = tampered[90] ^ 1
-    assert verify_webauthn_registration(wa_ceremony(),
+    assert verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(WA_CLIENT_CREATE), tampered, NOW + 10, ["packed"]) is .Err(_)
-    let auth_r = verify_webauthn_authentication(wa_ceremony(),
+    let auth_r = verify_webauthn_authentication(wa_ceremony("authentication"),
         wa_stored_cose(WA_COSE_ES256_REAL), wa_cred_id(),
         bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_ASSERT_SIG_ES256), bytes_of("user-42"), NOW + 10)
     assert auth_r is .Ok(v) && v.new_sign_count == 7
     let bad_sig = wa_hex(WA_ASSERT_SIG_ES256)
     bad_sig[bad_sig.len() - 1] = bad_sig[bad_sig.len() - 1] ^ 1
-    assert verify_webauthn_authentication(wa_ceremony(),
+    assert verify_webauthn_authentication(wa_ceremony("authentication"),
         wa_stored_cose(WA_COSE_ES256_REAL), wa_cred_id(),
         bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         bad_sig, bytes_of("user-42"), NOW + 10) is .Err(_)
     // Registration options advertise the verifiable algs.
-    let reg = webauthn_registration_options_json(wa_ceremony(), "Example",
+    let reg = webauthn_registration_options_json(wa_ceremony("registration"), "Example",
         bytes_of("user-42"), "user@example.com", "User", 60000,
         Vec.new<Vec<u8>>(), "none")
     assert reg is .Ok(v) && v.contains("\"alg\":-7") && v.contains("\"alg\":-257")
 }
 
 test "webauthn rs256 registration and authentication" {
-    let none_r = verify_webauthn_registration(wa_ceremony(),
+    let none_r = verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_NONE_RS256), NOW + 10, ["none", "packed"])
     assert none_r is .Ok(v) && v.cose_key.alg == -257 && v.cose_key.n.len() == 256
-    let packed_r = verify_webauthn_registration(wa_ceremony(),
+    let packed_r = verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_PACKED_RS256), NOW + 10, ["packed"])
     assert packed_r is .Ok(v) && v.attestation_verified
-    let auth_r = verify_webauthn_authentication(wa_ceremony(),
+    let auth_r = verify_webauthn_authentication(wa_ceremony("authentication"),
         wa_stored_cose(WA_COSE_RS256), wa_cred_id(),
         bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_ASSERT_SIG_RS256), bytes_of("user-42"), NOW + 10)
     assert auth_r is .Ok(v) && v.new_sign_count == 7
     let bad_sig = wa_hex(WA_ASSERT_SIG_RS256)
     bad_sig[200] = bad_sig[200] ^ 1
-    assert verify_webauthn_authentication(wa_ceremony(),
+    assert verify_webauthn_authentication(wa_ceremony("authentication"),
         wa_stored_cose(WA_COSE_RS256), wa_cred_id(),
         bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         bad_sig, bytes_of("user-42"), NOW + 10) is .Err(_)
@@ -1167,10 +1176,10 @@ const WA_ASSERT_SIG_ES384: str = "3066023100e5a128e76c3da8e7e5c22ccf71d078232157
 const SAML_DOC_PRETTY: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_req12345678\">\n  <saml:Issuer>https://idp.example.com/entity</saml:Issuer>\n  <samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status>\n    <saml:Assertion Version=\"2.0\" ID=\"_assert1\" IssueInstant=\"2030-01-01T00:00:00Z\">\n      <saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>Y/J/QbyB1rnNZ2Tgj19POac25sBESzWyzAS20aLpa58=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>11ZXA8jssVOJV8QbrTN+u4fo2/j8zhlM96MNvKLPp1ndzP2YDC57r9zY1510NJWgnHTIJ56yFTXUPbHbVK92QzeAheeZBVAn1VtNwzKL31lDa2UPeqeyHguTfiCudqUev78BCCeQh/ruLIQChA8GO01dtABVaA81QoNao3iexUfZLKr+n8O0In4rW5QYA36Qp/a1ABaRCG6iJAFLfU0zBxYXIr0ENxmrp3+m15evcLy9MrtRENRi7EWtvxANlfskatwjCjsxDzW6vXOFmQ2pN+AW+b6/4hPvQJr46Qh+0A5pHNGiyzZOOz0KV/vB5eGexZfTshnYBQwXFBfNmkJXFQ==</ds:SignatureValue></ds:Signature>\n      <saml:Subject>\n        <saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID>\n        <saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_req12345678\" NotOnOrAfter=\"2030-01-01T00:05:00Z\"/></saml:SubjectConfirmation>\n      </saml:Subject>\n      <saml:Conditions NotOnOrAfter=\"2030-01-01T00:10:00Z\" NotBefore=\"2029-12-31T23:55:00Z\"><saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions>\n      <saml:AuthnStatement SessionIndex=\"sess-1\" AuthnInstant=\"2029-12-31T23:59:00Z\"/>\n    </saml:Assertion>\n</samlp:Response>"
 
 test "webauthn es384 packed and assertion" {
-    let packed_r = verify_webauthn_registration(wa_ceremony(),
+    let packed_r = verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_PACKED_ES384), NOW + 10, ["packed"])
     assert packed_r is .Ok(v) && v.attestation_verified && v.cose_key.alg == -35
-    let auth_r = verify_webauthn_authentication(wa_ceremony(),
+    let auth_r = verify_webauthn_authentication(wa_ceremony("authentication"),
         wa_stored_cose(WA_COSE_ES384), wa_cred_id(),
         bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_ASSERT_SIG_ES384), bytes_of("user-42"), NOW + 10)
@@ -1255,7 +1264,7 @@ test "interop webauthn attestation cbor fixture" {
     let att = wa_hex("a363666d74646e6f6e656761747453746d74a06861757468446174615871a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d00000000000000000000000000000000000000000010101112131415161718191a1b1c1d1e1fa4010103272006215820d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
     let decoded_r = cbor_decode(att)
     assert decoded_r is .Ok(v) && v.kind == "map" && v.keys.len() == 3
-    let r = verify_webauthn_registration(wa_ceremony(),
+    let r = verify_webauthn_registration(wa_ceremony("registration"),
         bytes_of(WA_CLIENT_CREATE), att, NOW + 10, ["none"])
     assert r is .Ok(v) && v.attestation_format == "none"
         && v.cose_key.alg == -8 && v.credential_id.len() == 16
@@ -1350,7 +1359,7 @@ test "negative cbor malformed and truncated refused" {
             j = j + 1
         }
         assert cbor_decode(prefix) is .Err(_)
-        assert verify_webauthn_registration(wa_ceremony(),
+        assert verify_webauthn_registration(wa_ceremony("registration"),
             bytes_of(WA_CLIENT_CREATE), prefix, NOW + 10, ["none"]) is .Err(_)
         i = i + 1
     }
@@ -1428,7 +1437,7 @@ test "negative webauthn truncated assertion refused" {
             prefix.push(auth[j])
             j = j + 1
         }
-        assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
             wa_cred_id(), client, prefix, sig, bytes_of("user-42"), NOW + 10) is .Err(_)
         i = i + 1
     }
@@ -1442,7 +1451,7 @@ test "negative webauthn truncated assertion refused" {
             prefix.push(sig[j])
             j = j + 1
         }
-        assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
             wa_cred_id(), client, auth, prefix, bytes_of("user-42"), NOW + 10) is .Err(_)
         i = i + 1
     }
@@ -1456,7 +1465,7 @@ test "negative webauthn truncated assertion refused" {
             prefix.push(client[j])
             j = j + 1
         }
-        assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
             wa_cred_id(), prefix, auth, sig, bytes_of("user-42"), NOW + 10) is .Err(_)
         i = i + 1
     }
@@ -1466,7 +1475,7 @@ test "negative webauthn truncated assertion refused" {
         if i >= sig.len() { break }
         let mutated = sig.clone()
         mutated[i] = mutated[i] ^ 1
-        assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
             wa_cred_id(), client, auth, mutated, bytes_of("user-42"), NOW + 10) is .Err(_)
         i = i + 1
     }
@@ -1475,7 +1484,7 @@ test "negative webauthn truncated assertion refused" {
         if i >= auth.len() { break }
         let mutated = auth.clone()
         mutated[i] = mutated[i] ^ 1
-        assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
             wa_cred_id(), client, mutated, sig, bytes_of("user-42"), NOW + 10) is .Err(_)
         i = i + 1
     }
@@ -1545,4 +1554,174 @@ test "session entropy boundary roundtrip" {
         j = j + 1
     }
     assert create_session(secret(), "__Host-session", "user-1", "", too_long, NOW, 3600) is .Err(_)
+}
+
+// ---------- binding: email_verified, issuer, discovery SSRF,
+// ---------- JWKS oct, WebAuthn purpose, CBOR boundaries ----------
+
+test "negative email without verified flag is not verified" {
+    // Absent email_verified: email is present but unverified.
+    let r = verify_id_token_hs256(signed(payload(NOW + 3600, NOW - 10)),
+        secret(), ISSUER, "cid", NONCE, NOW, 60)
+    assert r is .Ok(v) && v.email == "a@example.com" && !v.email_verified
+    let verified = payload(NOW + 3600, NOW - 10)
+        .replace("\"email\":\"a@example.com\"",
+            "\"email\":\"a@example.com\",\"email_verified\":true")
+    let r2 = verify_id_token_hs256(signed(verified),
+        secret(), ISSUER, "cid", NONCE, NOW, 60)
+    assert r2 is .Ok(v) && v.email_verified
+    let unverified = payload(NOW + 3600, NOW - 10)
+        .replace("\"email\":\"a@example.com\"",
+            "\"email\":\"a@example.com\",\"email_verified\":false")
+    let r3 = verify_id_token_hs256(signed(unverified),
+        secret(), ISSUER, "cid", NONCE, NOW, 60)
+    assert r3 is .Ok(v) && !v.email_verified
+    // String/number lookalikes are refused, never coerced.
+    let as_string = payload(NOW + 3600, NOW - 10)
+        .replace("\"email\":\"a@example.com\"",
+            "\"email\":\"a@example.com\",\"email_verified\":\"true\"")
+    assert verify_id_token_hs256(signed(as_string),
+        secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    let as_number = payload(NOW + 3600, NOW - 10)
+        .replace("\"email\":\"a@example.com\"",
+            "\"email\":\"a@example.com\",\"email_verified\":1")
+    assert verify_id_token_hs256(signed(as_number),
+        secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    let no_email = payload(NOW + 3600, NOW - 10)
+        .replace("\"email\":\"a@example.com\"", "\"email_verified\":true")
+    assert verify_id_token_hs256(signed(no_email),
+        secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+}
+
+test "negative pending auth bound to issuer" {
+    let p = pending()
+    assert p.issuer == ISSUER && p.client_id == "cid"
+        && p.redirect_uri == "https://app.example.com/callback"
+    // RFC 9207 iss: matching accepted, foreign refused.
+    assert parse_callback(
+        "code=abc&state=${p.state}&iss=https%3A%2F%2Fissuer.example.com",
+        p, NOW + 10) is .Ok(_)
+    assert parse_callback(
+        "code=abc&state=${p.state}&iss=https%3A%2F%2Fevil.example.com",
+        p, NOW + 10) is .Err(_)
+    assert parse_callback("code=abc&state=${p.state}&iss=",
+        p, NOW + 10) is .Err(_)
+    // A client with no issuer cannot begin, and an unbound
+    // hand-constructed pending record cannot complete.
+    let unbound = client()
+    unbound.issuer = ""
+    assert begin_auth(unbound, ent(1), ent(41), ent(81), NOW, 600) is .Err(_)
+    let forged = p
+    forged.issuer = ""
+    assert parse_callback("code=abc&state=${p.state}", forged, NOW + 10) is .Err(_)
+    // Code exchange only through the bound configuration.
+    assert token_request_pending(client(), p, "code-1") is .Ok(_)
+    let other_issuer = client()
+    other_issuer.issuer = "https://other.example.com"
+    other_issuer.authorization_endpoint = "https://other.example.com/authorize"
+    other_issuer.token_endpoint = "https://other.example.com/token"
+    assert token_request_pending(other_issuer, p, "code-1") is .Err(_)
+    let other_client = client()
+    other_client.client_id = "other-cid"
+    assert token_request_pending(other_client, p, "code-1") is .Err(_)
+    let other_redirect = client()
+    other_redirect.redirect_uri = "https://app.example.com/other"
+    assert token_request_pending(other_redirect, p, "code-1") is .Err(_)
+    // Discovery fills the binding.
+    let d = match parse_discovery(discovery_json(), ISSUER) {
+        .Ok(v) => v,
+        .Err(m) => Discovery { issuer: m, authorization_endpoint: "", token_endpoint: "", jwks_uri: "", userinfo_endpoint: "", revocation_endpoint: "", end_session_endpoint: "", code_challenge_methods: [], id_token_signing_algs: [], scopes_supported: [], token_endpoint_auth_methods: [] },
+    }
+    let dc = client_from_discovery(d, "cid", "https://app.example.com/callback", "", ["openid"])
+    assert dc.issuer == ISSUER
+}
+
+test "negative discovery ssrf hosts refused" {
+    for issuer in [
+        "https://127.0.0.1", "http://127.0.0.1:8080",
+        "https://10.0.0.5", "https://192.168.1.1",
+        "https://172.16.0.1", "https://172.31.255.255",
+        "https://169.254.169.254", "https://100.64.0.1",
+        "https://0.0.0.0", "https://224.0.0.1",
+        "https://2130706433", "https://0x7f000001",
+        "https://0177.0.0.1", "https://127.1",
+        "https://localhost", "https://idp.localhost",
+        "https://idp.local", "https://idp.internal",
+        "https://[::1]", "https://[fe80::1]",
+        "https://[fd00::1]", "https://[ff02::1]",
+        "https://[::ffff:127.0.0.1]", "https://[2001:db8::1]",
+    ] {
+        assert discovery_url(issuer) is .Err(_)
+        assert parse_discovery(discovery_json(), issuer) is .Err(_)
+    }
+    // Public issuer, but an endpoint in the document points inside.
+    for endpoint in [
+        "https://127.0.0.1/token", "https://169.254.169.254/latest",
+        "https://10.1.2.3/token", "http://localhost:8080/token",
+        "https://[::1]/token", "https://metadata.internal/token",
+    ] {
+        let doc = discovery_json()
+            .replace("https://issuer.example.com/token", endpoint)
+        assert parse_discovery(doc, ISSUER) is .Err(_)
+    }
+    let jwks_inside = discovery_json()
+        .replace("https://issuer.example.com/jwks", "https://192.168.0.1/jwks")
+    assert parse_discovery(jwks_inside, ISSUER) is .Err(_)
+    // Public hosts still work, including a public IP literal.
+    assert discovery_url("https://issuer.example.com") is .Ok(_)
+    assert discovery_url("https://8.8.8.8") is .Ok(_)
+    assert discovery_url("https://[2001:4860:4860::8888]") is .Ok(_)
+    assert parse_discovery(discovery_json(), ISSUER) is .Ok(_)
+}
+
+test "negative webauthn ceremony purpose binding" {
+    // Registration ceremony cannot be spent as authentication and
+    // vice versa, in options generation or verification, even
+    // with otherwise valid fixture responses.
+    assert webauthn_ceremony("login", wa_challenge(), "example.com",
+        ["https://example.com"], NOW, 300, true) is .Err(_)
+    assert webauthn_ceremony("", wa_challenge(), "example.com",
+        ["https://example.com"], NOW, 300, true) is .Err(_)
+    assert webauthn_authentication_options_json(
+        wa_ceremony("registration"), 60000, [wa_cred_id()]) is .Err(_)
+    assert webauthn_registration_options_json(
+        wa_ceremony("authentication"), "Example", bytes_of("user-42"),
+        "u", "U", 60000, Vec.new<Vec<u8>>(), "none") is .Err(_)
+    assert verify_webauthn_registration(wa_ceremony("authentication"),
+        bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_NONE), NOW + 10,
+        ["none"]) is .Err(_)
+    assert verify_webauthn_authentication(wa_ceremony("registration"),
+        wa_stored(0), wa_cred_id(), bytes_of(WA_CLIENT_GET),
+        wa_hex(WA_AUTH_ASSERT), wa_hex(WA_SIG_ASSERT),
+        bytes_of("user-42"), NOW + 10) is .Err(_)
+    // Matching purposes still verify.
+    assert verify_webauthn_registration(wa_ceremony("registration"),
+        bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_NONE), NOW + 10,
+        ["none"]) is .Ok(_)
+    assert verify_webauthn_authentication(wa_ceremony("authentication"),
+        wa_stored(0), wa_cred_id(), bytes_of(WA_CLIENT_GET),
+        wa_hex(WA_AUTH_ASSERT), wa_hex(WA_SIG_ASSERT),
+        bytes_of("user-42"), NOW + 10) is .Ok(_)
+}
+
+test "negative cbor boundary integers and duplicate byte keys" {
+    // Representable extremes decode exactly, without overflow.
+    assert cbor_decode(wa_hex("1b7fffffffffffffff")) is .Ok(v)
+        && v.int_value == 9223372036854775807
+    assert cbor_decode(wa_hex("3b7fffffffffffffff")) is .Ok(v)
+        && v.int_value == -9223372036854775807 - 1
+    // One past each extreme is refused, not wrapped or panicked.
+    assert cbor_decode(wa_hex("1b8000000000000000")) is .Err(_)
+    assert cbor_decode(wa_hex("3b8000000000000000")) is .Err(_)
+    assert cbor_decode(wa_hex("3bffffffffffffffff")) is .Err(_)
+    // Duplicate byte-string keys refused at equal and at
+    // different lengths; distinct byte keys accepted.
+    assert cbor_decode(wa_hex("a2410101410102")) is .Err(_)
+    assert cbor_decode(wa_hex("a24201020142010202")) is .Err(_)
+    assert cbor_decode(wa_hex("a241010142010202")) is .Ok(_)
+    // Truncated heads at every argument width, break, undefined.
+    for hex in ["18", "1901", "1a0001", "1b00000001", "38", "58",
+        "5901", "5a0001", "5b00000001", "78", "98", "b8", "ff", "f7"] {
+        assert cbor_decode(wa_hex(hex)) is .Err(_)
+    }
 }

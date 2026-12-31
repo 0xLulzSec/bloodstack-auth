@@ -27,7 +27,7 @@ SHA-256, HMAC, and Ed25519 only.
   HTTPS endpoint validation, and a hard requirement that the provider
   advertise S256 PKCE and the `code` response type.
 - **ID-token verification.** HS256, EdDSA, RS256/RS384/RS512, and
-  ES256/ES384/ES512, including JWKS key selection by `kid` for `oct`,
+  ES256/ES384/ES512, including JWKS key selection by `kid` for
   OKP Ed25519, RSA, and EC keys, with the key type required to match
   the alg. Direct verifiers exist for HS256, EdDSA, RS256
   (`verify_id_token_rs256`), and ES256 (`verify_id_token_es256`).
@@ -127,6 +127,7 @@ options JSON to the browser, then verify the response:
 
 ```blood
 let ceremony = bloodstack_auth.webauthn_ceremony(
+    "registration",
     bloodstack_auth.new_webauthn_challenge()?,
     "example.com", ["https://example.com"], now, 300, true)?
 let options = bloodstack_auth.webauthn_registration_options_json(
@@ -157,7 +158,29 @@ let response = bloodstack_auth.verify_saml_response_post_signed(
 
 - PKCE `plain` is refused; only S256 challenges are produced or
   accepted, and discovery documents that fail to advertise S256 are
-  rejected.
+  rejected. A client is bound to its issuer (`Client.issuer`, filled
+  by `client_from_discovery`): `PendingAuth` carries the issuer,
+  client_id, and redirect_uri it was begun with, a presented RFC 9207
+  `iss` callback parameter must match it, and `token_request_pending`
+  refuses to exchange the code through any other configuration.
+- Discovery is fetched server-side, so the issuer and every endpoint
+  in the document must name a public host: loopback, private,
+  link-local (cloud metadata), CGNAT, multicast, and reserved IP
+  literals, non-canonical numeric IP forms, and `localhost` /
+  `.local` / `.internal` names are refused (SSRF). The fetching
+  caller must still refuse private DNS answers at fetch time.
+- A JWKS document is public, so symmetric `oct` keys are refused in
+  `parse_jwks` and HS256 is refused by `verify_id_token_jwks`:
+  anyone could otherwise forge tokens with the published secret.
+  HS256 remains available only with a caller-held secret via
+  `verify_id_token_hs256`.
+- `Claims.email_verified` is true only when the provider asserted
+  the JSON boolean `true`; absent or `false` leaves the email an
+  unverified claim (never use it for account linking), and a
+  string/number lookalike is refused.
+- WebAuthn ceremonies are bound to their purpose
+  (`"registration"` or `"authentication"`) at creation; options
+  generation and verification refuse the other purpose.
 - Endpoints, redirect URIs, and issuers must be HTTPS. Plain HTTP is
   accepted only on loopback hosts (`localhost`, `127.0.0.1`, `[::1]`)
   for local development. Fragments, userinfo, spaces, and control
@@ -314,7 +337,7 @@ and the deterministic minting functions (`create_session`,
 ## Development
 
 ```sh
-blood test    # 73 tests: PKCE vector, flow, JWT incl. RS256/ES256,
+blood test    # 78 tests: PKCE vector, flow, JWT incl. RS256/ES256,
               # JWKS, RSA/ECDSA/SHA-512 vectors, session, CSRF,
               # CBOR/COSE vectors, deterministic CBOR/JWT/XML parser
               # fuzz, fail-closed WebAuthn/OIDC/SAML negatives
