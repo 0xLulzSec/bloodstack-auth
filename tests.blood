@@ -40,7 +40,9 @@ fn pending() -> PendingAuth {
     match r {
         .Ok(v) => v,
         .Err(m) => PendingAuth {
+            kind: .Public,
             issuer: "",
+            iss_required: false,
             client_id: "",
             redirect_uri: "",
             url: m,
@@ -63,7 +65,7 @@ fn signed(payload_json: str) -> str {
 }
 
 fn discovery_json() -> str {
-    "{\"issuer\":\"${ISSUER}\",\"authorization_endpoint\":\"https://issuer.example.com/authorize\",\"token_endpoint\":\"https://issuer.example.com/token\",\"jwks_uri\":\"https://issuer.example.com/jwks\",\"userinfo_endpoint\":\"https://issuer.example.com/userinfo\",\"code_challenge_methods_supported\":[\"S256\"],\"id_token_signing_alg_values_supported\":[\"HS256\",\"EdDSA\"],\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"]}"
+    "{\"issuer\":\"${ISSUER}\",\"authorization_endpoint\":\"https://issuer.example.com/authorize\",\"token_endpoint\":\"https://issuer.example.com/token\",\"jwks_uri\":\"https://issuer.example.com/jwks\",\"userinfo_endpoint\":\"https://issuer.example.com/userinfo\",\"code_challenge_methods_supported\":[\"S256\"],\"id_token_signing_alg_values_supported\":[\"HS256\",\"EdDSA\"],\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"token_endpoint_auth_methods_supported\":[\"none\",\"client_secret_basic\"],\"end_session_endpoint\":\"https://issuer.example.com/logout\",\"revocation_endpoint\":\"https://issuer.example.com/revoke\",\"backchannel_logout_supported\":true,\"backchannel_logout_session_supported\":true}"
 }
 
 // ---------- encoding ----------
@@ -181,6 +183,7 @@ test "token request public client" {
 
 test "token request confidential client" {
     let c = client()
+    c.kind = .Confidential
     c.client_secret = "s3cret-s3cret-1234"
     let p = pending()
     let r = token_request(c, "code-1", p.code_verifier)
@@ -330,14 +333,16 @@ test "jwks verification" {
     let token = signed(payload(NOW + 3600, NOW - 10))
     // Even a hand-constructed oct Jwk cannot verify HS256 here;
     // the same token still verifies with the caller-held secret.
-    let forged_keys = [Jwk { kid: "key-1", kty: "oct", alg: "HS256", key_use: "sig", crv: "", x: "", y: "", n: "", e: "", k: oct }]
+    let forged_keys = Vec.new<Jwk>()
+    forged_keys.push(Jwk { kid: "key-1", kty: "oct", alg: "HS256", key_use: "sig", crv: "", x: "", y: "", n: "", e: "", k: oct })
     assert verify_id_token_jwks(token, forged_keys, ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
     assert verify_id_token_hs256(token, secret(), ISSUER, "cid", NONCE, NOW, 60) is .Ok(_)
     let wrong_kid = match sign_jwt_hs256(payload(NOW + 3600, NOW - 10), secret(), "key-2") { .Ok(v) => v, .Err(_) => "" }
     assert verify_id_token_jwks(wrong_kid, forged_keys, ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
     let rsa_jwks = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"rsa-1\",\"alg\":\"RS256\",\"use\":\"sig\",\"n\":\"AQAB\",\"e\":\"AQAB\"}]}"
     let rsa_keys_r = parse_jwks(rsa_jwks)
-    assert rsa_keys_r is .Ok(v) && v.len() == 1
+    // A 24-bit modulus is refused at ingest now.
+    assert rsa_keys_r is .Err(_)
     let rsa_keys = match rsa_keys_r { .Ok(v) => v, .Err(_) => Vec.new<Jwk>() }
     let body = b64url_encode(bytes_of(payload(NOW + 3600, NOW - 10)))
     let rs_header = b64url_encode(bytes_of("{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"rsa-1\"}"))
@@ -549,8 +554,11 @@ fn wa_ceremony(purpose: str) -> WebAuthnCeremony {
             challenge: Vec.new<u8>(),
             rp_id: "",
             origins: Vec.new<str>(),
+            issued_at: 0,
             expires_at: 0,
             require_user_verification: false,
+            allowed_algs: Vec.new<i64>(),
+            user_handle: Vec.new<u8>(),
         },
     }
 }
@@ -561,6 +569,9 @@ fn wa_stored(sign_count: u64) -> StoredCredential {
         public_key_cose: wa_hex(WA_COSE_EDDSA),
         sign_count: sign_count,
         user_handle: bytes_of("user-42"),
+        backup_eligible: true,
+        backup_state: true,
+        rp_id: "example.com",
     }
 }
 
@@ -701,10 +712,13 @@ test "webauthn authentication eddsa" {
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10)
     assert r is .Ok(v) && v.new_sign_count == 7 && v.user_verified
-    // Counter must advance.
-    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(7),
+    // Synced (backup-eligible) credential with UV: a
+    // non-advancing counter is an anomaly flag, never a
+    // backwards counter, and not a silent pass.
+    let anomaly_r = verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(7),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
-        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10)
+    assert anomaly_r is .Ok(v) && v.counter_anomaly && v.new_sign_count == 7
     // Zero counter on both sides is accepted (synced passkey).
     assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT_ZERO),
@@ -1060,6 +1074,9 @@ fn wa_stored_cose(cose_hex: str) -> StoredCredential {
         public_key_cose: wa_hex(cose_hex),
         sign_count: 0,
         user_handle: bytes_of("user-42"),
+        backup_eligible: true,
+        backup_state: true,
+        rp_id: "example.com",
     }
 }
 
@@ -1176,10 +1193,15 @@ const WA_ASSERT_SIG_ES384: str = "3066023100e5a128e76c3da8e7e5c22ccf71d078232157
 const SAML_DOC_PRETTY: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_req12345678\">\n  <saml:Issuer>https://idp.example.com/entity</saml:Issuer>\n  <samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status>\n    <saml:Assertion Version=\"2.0\" ID=\"_assert1\" IssueInstant=\"2030-01-01T00:00:00Z\">\n      <saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>Y/J/QbyB1rnNZ2Tgj19POac25sBESzWyzAS20aLpa58=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>11ZXA8jssVOJV8QbrTN+u4fo2/j8zhlM96MNvKLPp1ndzP2YDC57r9zY1510NJWgnHTIJ56yFTXUPbHbVK92QzeAheeZBVAn1VtNwzKL31lDa2UPeqeyHguTfiCudqUev78BCCeQh/ruLIQChA8GO01dtABVaA81QoNao3iexUfZLKr+n8O0In4rW5QYA36Qp/a1ABaRCG6iJAFLfU0zBxYXIr0ENxmrp3+m15evcLy9MrtRENRi7EWtvxANlfskatwjCjsxDzW6vXOFmQ2pN+AW+b6/4hPvQJr46Qh+0A5pHNGiyzZOOz0KV/vB5eGexZfTshnYBQwXFBfNmkJXFQ==</ds:SignatureValue></ds:Signature>\n      <saml:Subject>\n        <saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID>\n        <saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_req12345678\" NotOnOrAfter=\"2030-01-01T00:05:00Z\"/></saml:SubjectConfirmation>\n      </saml:Subject>\n      <saml:Conditions NotOnOrAfter=\"2030-01-01T00:10:00Z\" NotBefore=\"2029-12-31T23:55:00Z\"><saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions>\n      <saml:AuthnStatement SessionIndex=\"sess-1\" AuthnInstant=\"2029-12-31T23:59:00Z\"/>\n    </saml:Assertion>\n</samlp:Response>"
 
 test "webauthn es384 packed and assertion" {
-    let packed_r = verify_webauthn_registration(wa_ceremony("registration"),
+    // ES384 is outside the default alg policy; widen explicitly.
+    let reg_ceremony = wa_ceremony("registration")
+    reg_ceremony.allowed_algs = [-35]
+    let packed_r = verify_webauthn_registration(reg_ceremony,
         bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_PACKED_ES384), NOW + 10, ["packed"])
     assert packed_r is .Ok(v) && v.attestation_verified && v.cose_key.alg == -35
-    let auth_r = verify_webauthn_authentication(wa_ceremony("authentication"),
+    let auth_ceremony = wa_ceremony("authentication")
+    auth_ceremony.allowed_algs = [-35]
+    let auth_r = verify_webauthn_authentication(auth_ceremony,
         wa_stored_cose(WA_COSE_ES384), wa_cred_id(),
         bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_ASSERT_SIG_ES384), bytes_of("user-42"), NOW + 10)
@@ -1241,9 +1263,9 @@ test "interop oidc discovery fixture" {
     let r = parse_discovery(doc, ISSUER)
     assert r is .Ok(v) && v.token_endpoint == "https://issuer.example.com/token"
         && v.id_token_signing_algs.contains("RS256")
-    let d = match parse_discovery(doc, ISSUER) { .Ok(v) => v, .Err(m) => Discovery { issuer: m, authorization_endpoint: "", token_endpoint: "", jwks_uri: "", userinfo_endpoint: "", revocation_endpoint: "", end_session_endpoint: "", code_challenge_methods: [], id_token_signing_algs: [], scopes_supported: [], token_endpoint_auth_methods: [] } }
-    let c = client_from_discovery(d, "cid", "https://app.example.com/callback", "", ["openid"])
-    assert c.authorization_endpoint == "https://issuer.example.com/authorize"
+    let d = match parse_discovery(doc, ISSUER) { .Ok(v) => v, .Err(m) => Discovery { issuer: m, authorization_endpoint: "", token_endpoint: "", jwks_uri: "", userinfo_endpoint: "", revocation_endpoint: "", end_session_endpoint: "", code_challenge_methods: [], id_token_signing_algs: [], scopes_supported: [], token_endpoint_auth_methods: [], subject_types_supported: [], iss_parameter_supported: false, revocation_endpoint_auth_methods: [], frontchannel_logout_supported: false, frontchannel_logout_session_supported: false, backchannel_logout_supported: false, backchannel_logout_session_supported: false } }
+    let c_r = client_from_discovery(d, .Confidential, "cid", "https://app.example.com/callback", "confidential-secret-1234", ["openid"])
+    assert c_r is .Ok(v) && v.authorization_endpoint == "https://issuer.example.com/authorize"
 }
 
 test "interop rfc8037 eddsa token and cose key" {
@@ -1630,10 +1652,10 @@ test "negative pending auth bound to issuer" {
     // Discovery fills the binding.
     let d = match parse_discovery(discovery_json(), ISSUER) {
         .Ok(v) => v,
-        .Err(m) => Discovery { issuer: m, authorization_endpoint: "", token_endpoint: "", jwks_uri: "", userinfo_endpoint: "", revocation_endpoint: "", end_session_endpoint: "", code_challenge_methods: [], id_token_signing_algs: [], scopes_supported: [], token_endpoint_auth_methods: [] },
+        .Err(m) => Discovery { issuer: m, authorization_endpoint: "", token_endpoint: "", jwks_uri: "", userinfo_endpoint: "", revocation_endpoint: "", end_session_endpoint: "", code_challenge_methods: [], id_token_signing_algs: [], scopes_supported: [], token_endpoint_auth_methods: [], subject_types_supported: [], iss_parameter_supported: false, revocation_endpoint_auth_methods: [], frontchannel_logout_supported: false, frontchannel_logout_session_supported: false, backchannel_logout_supported: false, backchannel_logout_session_supported: false },
     }
-    let dc = client_from_discovery(d, "cid", "https://app.example.com/callback", "", ["openid"])
-    assert dc.issuer == ISSUER
+    let dc_r = client_from_discovery(d, .Public, "cid", "https://app.example.com/callback", "", ["openid"])
+    assert dc_r is .Ok(v) && v.issuer == ISSUER
 }
 
 test "negative discovery ssrf hosts refused" {
@@ -1724,4 +1746,645 @@ test "negative cbor boundary integers and duplicate byte keys" {
         "5901", "5a0001", "5b00000001", "78", "98", "b8", "ff", "f7"] {
         assert cbor_decode(wa_hex(hex)) is .Err(_)
     }
+}
+
+test "negative oidc binding hardening wave2" {
+    let body = b64url_encode(bytes_of(payload(NOW + 3600, NOW - 10)))
+    for dangerous in ["jku", "x5u", "jwk", "x5c", "zip"] {
+        let header = b64url_encode(bytes_of(
+            "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"${dangerous}\":\"x\"}"))
+        let input = "${header}.${body}"
+        let mac = hmac_sha256_digest(secret(), bytes_of(input))
+        assert verify_id_token_hs256("${input}.${b64url_encode(mac)}",
+            secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    }
+    let polluted = client()
+    polluted.authorization_endpoint =
+        "https://issuer.example.com/authorize?response_type=token"
+    assert begin_auth(polluted, ent(1), ent(41), ent(81), NOW, 600) is .Err(_)
+    assert !url_is_secure("https://issuer.example.com\\@evil.example.com/")
+    assert !url_is_secure("https://0x7f000001/token")
+    assert !url_is_secure("https://2130706433/token")
+    assert !url_is_secure("https://0177.0.0.1/token")
+    assert !url_is_secure("https://[bukan-ip]/token")
+    assert url_is_secure("https://8.8.8.8/token")
+    let no_openid = client()
+    no_openid.scopes = ["profile"]
+    assert begin_auth(no_openid, ent(1), ent(41), ent(81), NOW, 600) is .Err(_)
+    let p = pending()
+    assert parse_callback("code=abc;state=${p.state}", p, NOW + 10) is .Err(_)
+    assert parse_callback_url(
+        "https://app.example.com/callback?code=abc&state=${p.state}",
+        p, NOW + 10) is .Ok(_)
+    assert parse_callback_url(
+        "https://app.example.com/other?code=abc&state=${p.state}",
+        p, NOW + 10) is .Err(_)
+    assert parse_callback_url(
+        "https://evil.example.com/callback?code=abc&state=${p.state}",
+        p, NOW + 10) is .Err(_)
+    let none_alg = discovery_json().replace("[\"HS256\",\"EdDSA\"]", "[\"none\"]")
+    assert parse_discovery(none_alg, ISSUER) is .Err(_)
+    let no_alg = discovery_json().replace(
+        ",\"id_token_signing_alg_values_supported\":[\"HS256\",\"EdDSA\"]", "")
+    assert parse_discovery(no_alg, ISSUER) is .Err(_)
+    let iss_doc = discovery_json().replace("\"issuer\":",
+        "\"authorization_response_iss_parameter_supported\":true,\"issuer\":")
+    let d = match parse_discovery(iss_doc, ISSUER) {
+        .Ok(v) => v,
+        .Err(m) => Discovery { issuer: m, authorization_endpoint: "", token_endpoint: "", jwks_uri: "", userinfo_endpoint: "", revocation_endpoint: "", end_session_endpoint: "", code_challenge_methods: [], id_token_signing_algs: [], scopes_supported: [], token_endpoint_auth_methods: [], subject_types_supported: [], iss_parameter_supported: false, revocation_endpoint_auth_methods: [], frontchannel_logout_supported: false, frontchannel_logout_session_supported: false, backchannel_logout_supported: false, backchannel_logout_session_supported: false },
+    }
+    assert d.iss_parameter_supported
+    assert d.token_endpoint_auth_methods.contains("client_secret_basic")
+    let ic_r = client_from_discovery(d, .Public, "cid",
+        "https://app.example.com/callback", "", ["openid"])
+    let ic = match ic_r { .Ok(v) => v, .Err(_) => client() }
+    let ip = match begin_auth(ic, ent(1), ent(41), ent(81), NOW, 600) {
+        .Ok(v) => v,
+        .Err(_) => p,
+    }
+    assert ip.iss_required
+    assert parse_callback("code=abc&state=${ip.state}", ip, NOW + 10) is .Err(_)
+    assert parse_callback(
+        "code=abc&state=${ip.state}&iss=https%3A%2F%2Fissuer.example.com",
+        ip, NOW + 10) is .Ok(_)
+    let token_json = "{\"access_token\":\"at-1\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"openid admin\"}"
+    assert parse_token_response_checked(token_json, NOW, true, ["openid"]) is .Err(_)
+    assert parse_token_response_checked(token_json, NOW, false, ["openid"]) is .Err(_)
+    assert parse_token_response(
+        "{\"access_token\":\"at-1\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"\"}",
+        NOW) is .Err(_)
+    assert parse_userinfo("{\"sub\":\"user-1\",\"email\":\"a@example.com\",\"email_verified\":true}",
+        "user-1") is .Ok(v) && v.email_verified
+    assert parse_userinfo("{\"sub\":\"user-2\"}", "user-1") is .Err(_)
+    assert parse_userinfo("{\"sub\":\"user-1\",\"email_verified\":\"true\"}",
+        "user-1") is .Err(_)
+    let refresh_payload = "{\"iss\":\"${ISSUER}\",\"sub\":\"user-1\",\"aud\":\"cid\",\"exp\":${NOW + 3600},\"iat\":${NOW - 10}}"
+    assert verify_refresh_id_token_hs256(signed(refresh_payload),
+        secret(), ISSUER, "cid", "user-1", NOW, 60) is .Ok(_)
+    assert verify_refresh_id_token_hs256(signed(refresh_payload),
+        secret(), ISSUER, "cid", "user-2", NOW, 60) is .Err(_)
+    let bad_times = payload(NOW + 3600, NOW - 10)
+        .replace("\"nonce\":", "\"nbf\":${NOW + 7200},\"nonce\":")
+    assert verify_id_token_hs256(signed(bad_times),
+        secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    let claims = match verify_id_token_hs256(
+        signed(payload(NOW + 3600, NOW - 10)), secret(), ISSUER, "cid",
+        NONCE, NOW, 60) {
+        .Ok(v) => v,
+        .Err(_) => Claims { iss: "", sub: "", aud: [], exp: 0, iat: 0, nbf: 0, auth_time: 0, nonce: "", azp: "", email: "", email_verified: false, name: "", at_hash: "", c_hash: "", sid: "", jti: "", raw: "" },
+    }
+    assert subject_key(claims).contains(".")
+    assert subject_key(claims) != claims.sub
+}
+
+test "negative jwks semantic ingest" {
+    assert parse_jwks("{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"r1\",\"n\":\"AQAB\",\"e\":\"AQAB\"}]}") is .Err(_)
+    assert parse_jwks("{\"keys\":[{\"kty\":\"XYZ\",\"kid\":\"x1\"}]}") is .Err(_)
+    let ec_x = b64url_encode(ent(1))
+    let ec_y = b64url_encode(ent(41))
+    assert parse_jwks("{\"keys\":[{\"kty\":\"EC\",\"kid\":\"e1\",\"crv\":\"P-256\",\"x\":\"${ec_x}\",\"y\":\"${ec_y}\",\"key_ops\":[\"encrypt\"]}]}") is .Err(_)
+    assert parse_jwks("{\"keys\":[{\"kty\":\"EC\",\"kid\":\"e1\",\"crv\":\"P-256\",\"x\":\"${ec_x}\",\"y\":\"${ec_y}\",\"x5c\":[\"MIIB\"]}]}") is .Err(_)
+    assert parse_jwks("{\"keys\":[{\"kty\":\"EC\",\"kid\":\"e1\",\"crv\":\"P-256\",\"x\":\"${ec_x}\",\"y\":\"${ec_y}\"}]}") is .Err(_)
+    let zero_key = b64url_encode(Vec.filled<u8>(32, 0))
+    assert parse_jwks("{\"keys\":[{\"kty\":\"OKP\",\"kid\":\"o1\",\"crv\":\"Ed25519\",\"x\":\"${zero_key}\"}]}") is .Err(_)
+    assert !ed25519_point_valid(Vec.filled<u8>(32, 0))
+    assert !ed25519_point_valid(wa_hex("0100000000000000000000000000000000000000000000000000000000000000"))
+    assert !ed25519_signature_canonical(Vec.filled<u8>(64, 0xff))
+}
+
+test "negative webauthn invariant and backup binding" {
+    let manual = wa_ceremony("authentication")
+    manual.challenge = [7]
+    assert verify_webauthn_authentication(manual, wa_stored(0),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
+    let long_lived = wa_ceremony("authentication")
+    long_lived.expires_at = NOW + 86400 * 365
+    assert verify_webauthn_authentication(long_lived, wa_stored(0),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
+    let es_only = wa_ceremony("authentication")
+    es_only.allowed_algs = [-7]
+    assert verify_webauthn_authentication(es_only, wa_stored(0),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
+    let be_changed = wa_stored(0)
+    be_changed.backup_eligible = false
+    be_changed.backup_state = false
+    assert verify_webauthn_authentication(wa_ceremony("authentication"),
+        be_changed, wa_cred_id(), bytes_of(WA_CLIENT_GET),
+        wa_hex(WA_AUTH_ASSERT), wa_hex(WA_SIG_ASSERT),
+        bytes_of("user-42"), NOW + 10) is .Err(_)
+    let bs_changed = wa_stored(0)
+    bs_changed.backup_state = false
+    let bs_r = verify_webauthn_authentication(wa_ceremony("authentication"),
+        bs_changed, wa_cred_id(), bytes_of(WA_CLIENT_GET),
+        wa_hex(WA_AUTH_ASSERT), wa_hex(WA_SIG_ASSERT),
+        bytes_of("user-42"), NOW + 10)
+    assert bs_r is .Ok(v) && v.backup_state_changed && v.backup_state
+    let wrong_rp = wa_stored(0)
+    wrong_rp.rp_id = "other.example.com"
+    assert verify_webauthn_authentication(wa_ceremony("authentication"),
+        wrong_rp, wa_cred_id(), bytes_of(WA_CLIENT_GET),
+        wa_hex(WA_AUTH_ASSERT), wa_hex(WA_SIG_ASSERT),
+        bytes_of("user-42"), NOW + 10) is .Err(_)
+    let bad_counter = wa_stored(4294967296)
+    assert verify_webauthn_authentication(wa_ceremony("authentication"),
+        bad_counter, wa_cred_id(), bytes_of(WA_CLIENT_GET),
+        wa_hex(WA_AUTH_ASSERT), wa_hex(WA_SIG_ASSERT),
+        bytes_of("user-42"), NOW + 10) is .Err(_)
+    assert webauthn_ceremony("registration", wa_challenge(), "127.0.0.1",
+        ["https://127.0.0.1"], NOW, 300, true) is .Err(_)
+    assert webauthn_ceremony("registration", wa_challenge(), "example.com",
+        ["https://APP.example.com"], NOW, 300, true) is .Err(_)
+    assert webauthn_ceremony("registration", wa_challenge(), "example.com",
+        ["https://example.com:443"], NOW, 300, true) is .Err(_)
+    assert webauthn_registration_options_json(wa_ceremony("registration"),
+        "Example", bytes_of("user-42"), "u", "U", 60000,
+        Vec.new<Vec<u8>>(), "enterprise") is .Err(_)
+    assert webauthn_registration_options_json(wa_ceremony("registration"),
+        "Example", bytes_of("user-42"), "u", "U", 600000,
+        Vec.new<Vec<u8>>(), "none") is .Err(_)
+    let none_r = verify_webauthn_registration(wa_ceremony("registration"),
+        bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_NONE), NOW + 10, ["none"])
+    assert none_r is .Ok(v) && v.attestation_trust == "none"
+        && !v.aaguid_authenticated
+    let stored = match none_r {
+        .Ok(v) => stored_from_registered(v, bytes_of("user-42"), "example.com"),
+        .Err(_) => wa_stored(0),
+    }
+    assert stored.backup_eligible && stored.rp_id == "example.com"
+}
+
+test "negative cbor node budget and complex keys" {
+    let flood = Vec.new<u8>()
+    flood.push(0x99)
+    flood.push(0x13)
+    flood.push(0x88)
+    let i: u64 = 0
+    loop {
+        if i >= 5000 { break }
+        flood.push(0)
+        i = i + 1
+    }
+    assert cbor_decode(flood) is .Err(_)
+    assert cbor_decode(wa_hex("a1810102")) is .Err(_)
+    assert cbor_decode(wa_hex("a1a1010203")) is .Err(_)
+    let broken = CborValue {
+        kind: "map", int_value: 0, bytes_value: Vec.new<u8>(),
+        text_value: "", items: Vec.new<CborValue>(),
+        keys: [CborValue { kind: "uint", int_value: 1,
+            bytes_value: Vec.new<u8>(), text_value: "",
+            items: Vec.new<CborValue>(), keys: Vec.new<CborValue>(),
+            bool_value: false }],
+        bool_value: false,
+    }
+    assert cbor_map_get_int(broken, 1) is .Err(_)
+}
+
+// ---------- wave3 remaining lanes ----------
+
+test "client kind is explicit never inferred" {
+    let pub_c = client()
+    assert pub_c.kind is .Public
+    assert client_auth_method(pub_c) == "none"
+    assert validate_client(pub_c) is .Ok(_)
+    // Public client carrying a secret is refused, not upgraded.
+    let sneaky = client()
+    sneaky.client_secret = "confidential-secret-1234"
+    assert validate_client(sneaky) is .Err(_)
+    assert token_request(sneaky, "code-1", pending().code_verifier) is .Err(_)
+    // Confidential with empty/short secret is refused, not
+    // downgraded to public.
+    let conf = Client.new_confidential(
+        "https://issuer.example.com/authorize",
+        "https://issuer.example.com/token", "cid",
+        "https://app.example.com/callback", "")
+    conf.issuer = ISSUER
+    assert validate_client(conf) is .Err(_)
+    conf.client_secret = "short"
+    assert validate_client(conf) is .Err(_)
+    conf.client_secret = "confidential-secret-1234"
+    assert validate_client(conf) is .Ok(_)
+    assert client_auth_method(conf) == "client_secret_basic"
+    // Discovery auth-method check at construction.
+    let d = match parse_discovery(discovery_json(), ISSUER) {
+        .Ok(v) => v,
+        .Err(_) => client_discovery_blank(),
+    }
+    assert d.backchannel_logout_supported
+        && d.backchannel_logout_session_supported
+        && d.end_session_endpoint == "https://issuer.example.com/logout"
+    assert client_from_discovery(d, .Public, "cid",
+        "https://app.example.com/callback", "", ["openid"]) is .Ok(_)
+    let basic_only = discovery_json().replace(
+        "[\"none\",\"client_secret_basic\"]", "[\"client_secret_basic\"]")
+    let bd = match parse_discovery(basic_only, ISSUER) {
+        .Ok(v) => v,
+        .Err(_) => client_discovery_blank(),
+    }
+    assert client_from_discovery(bd, .Public, "cid",
+        "https://app.example.com/callback", "", ["openid"]) is .Err(_)
+    assert client_from_discovery(bd, .Confidential, "cid",
+        "https://app.example.com/callback", "", ["openid"]) is .Err(_)
+    // Absent auth methods default to client_secret_basic only.
+    let absent = discovery_json().replace(
+        ",\"token_endpoint_auth_methods_supported\":[\"none\",\"client_secret_basic\"]", "")
+    let ad = match parse_discovery(absent, ISSUER) {
+        .Ok(v) => v,
+        .Err(_) => client_discovery_blank(),
+    }
+    assert ad.token_endpoint_auth_methods.len() == 1
+        && ad.revocation_endpoint_auth_methods.contains("client_secret_basic")
+    assert client_from_discovery(ad, .Public, "cid",
+        "https://app.example.com/callback", "", ["openid"]) is .Err(_)
+    // Pending kind binding: a public pending cannot be exchanged
+    // through a confidential configuration of the same client.
+    let conf_same = client()
+    conf_same.kind = .Confidential
+    conf_same.client_secret = "confidential-secret-1234"
+    assert token_request_pending(conf_same, pending(), "code-1") is .Err(_)
+    // Backchannel session flag without backchannel is refused.
+    let inconsistent = discovery_json().replace(
+        "\"backchannel_logout_supported\":true",
+        "\"backchannel_logout_supported\":false")
+    assert parse_discovery(inconsistent, ISSUER) is .Err(_)
+}
+
+fn client_discovery_blank() -> Discovery {
+    Discovery {
+        issuer: "", authorization_endpoint: "", token_endpoint: "",
+        jwks_uri: "", userinfo_endpoint: "", revocation_endpoint: "",
+        end_session_endpoint: "", code_challenge_methods: [],
+        id_token_signing_algs: [], scopes_supported: [],
+        token_endpoint_auth_methods: [], subject_types_supported: [],
+        iss_parameter_supported: false,
+        revocation_endpoint_auth_methods: [],
+        frontchannel_logout_supported: false,
+        frontchannel_logout_session_supported: false,
+        backchannel_logout_supported: false,
+        backchannel_logout_session_supported: false,
+    }
+}
+
+test "http context parsers refuse error status and wrong type" {
+    let token_json = "{\"access_token\":\"at-1\",\"token_type\":\"Bearer\",\"expires_in\":3600}"
+    let ok_ctx = http_response_context(200, "application/json; charset=utf-8",
+        "no-store", token_json)
+    assert ok_ctx is .Ok(v) && v.content_type == "application/json"
+    let ctx = match ok_ctx {
+        .Ok(v) => v,
+        .Err(_) => HttpResponseContext { status: 0, content_type: "", cache_control: "", body: "" },
+    }
+    assert parse_token_response_http(ctx, NOW, false, []) is .Ok(_)
+    // Success body on an error status is not success.
+    let err_ctx = match http_response_context(500, "application/json", "no-store", token_json) {
+        .Ok(v) => v, .Err(_) => ctx,
+    }
+    assert parse_token_response_http(err_ctx, NOW, false, []) is .Err(_)
+    // Cacheable token response is refused.
+    let cacheable = match http_response_context(200, "application/json", "max-age=3600", token_json) {
+        .Ok(v) => v, .Err(_) => ctx,
+    }
+    assert parse_token_response_http(cacheable, NOW, false, []) is .Err(_)
+    let no_cc = match http_response_context(200, "application/json", "", token_json) {
+        .Ok(v) => v, .Err(_) => ctx,
+    }
+    assert parse_token_response_http(no_cc, NOW, false, []) is .Err(_)
+    let max_age_zero = match http_response_context(200, "application/json", "max-age=0", token_json) {
+        .Ok(v) => v, .Err(_) => ctx,
+    }
+    assert parse_token_response_http(max_age_zero, NOW, false, []) is .Err(_)
+    // Non-JSON and wrong charset are refused.
+    let html = match http_response_context(200, "text/html", "no-store", token_json) {
+        .Ok(v) => v, .Err(_) => ctx,
+    }
+    assert parse_token_response_http(html, NOW, false, []) is .Err(_)
+    assert http_response_context(200, "application/json; charset=iso-8859-1",
+        "no-store", token_json) is .Err(_)
+    assert http_response_context(99, "application/json", "", "{}") is .Err(_)
+    assert http_response_context(200, "application/json\r\nInjected: x",
+        "", "{}") is .Err(_)
+    // OAuth error on 400 is reported, other statuses generic.
+    let oauth_err = match http_response_context(400, "application/json",
+        "no-store", "{\"error\":\"invalid_grant\"}") {
+        .Ok(v) => v, .Err(_) => ctx,
+    }
+    assert parse_token_response_http(oauth_err, NOW, false, []) is .Err(_)
+    // Discovery/JWKS/userinfo through context.
+    let disc_ctx = match http_response_context(200, "application/json",
+        "max-age=600", discovery_json()) {
+        .Ok(v) => v, .Err(_) => ctx,
+    }
+    assert parse_discovery_http(disc_ctx, ISSUER) is .Ok(_)
+    let disc_err = match http_response_context(503, "application/json",
+        "", discovery_json()) {
+        .Ok(v) => v, .Err(_) => ctx,
+    }
+    assert parse_discovery_http(disc_err, ISSUER) is .Err(_)
+    assert parse_userinfo_http(disc_ctx, "user-1") is .Err(_)
+    // Cache-Control parsing strictness.
+    assert http_cache_max_age("max-age=600, public") is .Ok(v) && (v ?? 0) == 600
+    assert http_cache_max_age("no-store") is .Ok(v) && (v ?? 1) == 0
+    assert http_cache_max_age("public") is .Ok(v) && v is .None
+    assert http_cache_max_age("max-age=60, max-age=61") is .Err(_)
+    assert http_cache_max_age("max-age=-5") is .Err(_)
+    assert http_cache_max_age("max-age=99999999999") is .Err(_)
+    assert http_cache_max_age("max-age") is .Err(_)
+    assert http_cache_max_age("max-age=060") is .Err(_)
+}
+
+test "at hash and c hash bind token and code" {
+    let at = match token_hash_claim("HS256", "access-1") {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    let ch = match token_hash_claim("HS256", "code-1") {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    assert at.len() == 22 && ch.len() == 22 && at != ch
+    assert token_hash_claim("none", "access-1") is .Err(_)
+    assert token_hash_claim("HS256", "") is .Err(_)
+    let bound_payload = "{\"iss\":\"${ISSUER}\",\"sub\":\"user-1\",\"aud\":\"cid\",\"exp\":${NOW + 3600},\"iat\":${NOW - 10},\"nonce\":\"${NONCE}\",\"at_hash\":\"${at}\",\"c_hash\":\"${ch}\",\"sid\":\"sess-1\",\"jti\":\"tok-1\"}"
+    let token = signed(bound_payload)
+    let r = verify_id_token_hs256_bound(token, secret(), ISSUER, "cid",
+        NONCE, "access-1", "code-1", NOW, 60)
+    assert r is .Ok(v) && v.at_hash == at && v.c_hash == ch
+        && v.sid == "sess-1" && v.jti == "tok-1"
+    // Swapped access token or code is refused.
+    assert verify_id_token_hs256_bound(token, secret(), ISSUER, "cid",
+        NONCE, "access-2", "code-1", NOW, 60) is .Err(_)
+    assert verify_id_token_hs256_bound(token, secret(), ISSUER, "cid",
+        NONCE, "access-1", "code-2", NOW, 60) is .Err(_)
+    // Present claim with nothing supplied cannot skip the check.
+    assert verify_id_token_hs256_bound(token, secret(), ISSUER, "cid",
+        NONCE, "", "", NOW, 60) is .Err(_)
+    // Strict validators require presence.
+    let plain = match verify_id_token_hs256(
+        signed(payload(NOW + 3600, NOW - 10)), secret(), ISSUER, "cid",
+        NONCE, NOW, 60) {
+        .Ok(v) => v,
+        .Err(_) => Claims { iss: "", sub: "", aud: [], exp: 0, iat: 0,
+            nbf: 0, auth_time: 0, nonce: "", azp: "", email: "",
+            email_verified: false, name: "", at_hash: "", c_hash: "",
+            sid: "", jti: "", raw: "" },
+    }
+    assert validate_at_hash(plain, "HS256", "access-1") is .Err(_)
+    assert check_token_hashes(plain, "HS256", "", "") is .Ok(_)
+    // Malformed hash claim shape is refused at claims parse.
+    let bad = bound_payload.replace(at, "AQAB")
+    assert verify_id_token_hs256(signed(bad), secret(), ISSUER, "cid",
+        NONCE, NOW, 60) is .Err(_)
+    let empty_hash = bound_payload.replace("\"at_hash\":\"${at}\"", "\"at_hash\":\"\"")
+    assert verify_id_token_hs256(signed(empty_hash), secret(), ISSUER,
+        "cid", NONCE, NOW, 60) is .Err(_)
+}
+
+test "logout end session url and post logout callback" {
+    let c = client()
+    let state = "logout-state-0123456789abcdef"
+    let r = end_session_url("https://issuer.example.com/logout", c,
+        "aaa.bbb.ccc", "https://app.example.com/logged-out", state)
+    assert r is .Ok(v)
+        && v.starts_with("https://issuer.example.com/logout?client_id=cid")
+        && v.contains("id_token_hint=aaa.bbb.ccc")
+        && v.contains("post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Flogged-out")
+        && v.contains("state=${state}")
+    // Redirect without state, bad endpoints, bad hint refused.
+    assert end_session_url("https://issuer.example.com/logout", c,
+        "", "https://app.example.com/logged-out", "") is .Err(_)
+    assert end_session_url("http://issuer.example.com/logout", c,
+        "", "", "") is .Err(_)
+    assert end_session_url("https://issuer.example.com/logout?x=1", c,
+        "", "", "") is .Err(_)
+    assert end_session_url("https://issuer.example.com/logout", c,
+        "not-a-jwt", "", "") is .Err(_)
+    assert end_session_url("https://issuer.example.com/logout", c,
+        "", "javascript:alert(1)", state) is .Err(_)
+    // Post-logout callback state binding.
+    assert parse_post_logout_callback(
+        "https://app.example.com/logged-out?state=${state}", state) is .Ok(_)
+    assert parse_post_logout_callback(
+        "state=wrong-state-0123456789abcdef", state) is .Err(_)
+    assert parse_post_logout_callback("", state) is .Err(_)
+    assert parse_post_logout_callback(
+        "state=${state}&state=${state}", state) is .Err(_)
+    assert parse_post_logout_callback(
+        "state=${state};error=x", state) is .Err(_)
+    assert parse_post_logout_callback(
+        "state=${state}&error=access_denied", state) is .Err(_)
+}
+
+fn logout_token_signed(payload_json: str, typ: str) -> str {
+    let header = "{\"alg\":\"HS256\",\"typ\":\"${typ}\",\"kid\":\"key-1\"}"
+    let input = "${b64url_encode(bytes_of(header))}.${b64url_encode(bytes_of(payload_json))}"
+    "${input}.${b64url_encode(hmac_sha256_digest(secret(), bytes_of(input)))}"
+}
+
+test "backchannel logout token and revocation response parsers" {
+    let events = "\"events\":{\"http://schemas.openid.net/event/backchannel-logout\":{}}"
+    let good = "{\"iss\":\"${ISSUER}\",\"aud\":\"cid\",\"sub\":\"user-1\",\"sid\":\"sess-1\",\"exp\":${NOW + 600},\"iat\":${NOW - 10},\"jti\":\"logout-1\",${events}}"
+    let token = logout_token_signed(good, "logout+jwt")
+    let r = verify_backchannel_logout_token_hs256(token, secret(),
+        ISSUER, "cid", NOW, 60)
+    assert r is .Ok(v) && v.sub == "user-1" && v.sid == "sess-1"
+        && v.jti == "logout-1"
+    // Wrong typ (an ID token shape) is refused here, and a
+    // logout token is refused by the ID-token verifier.
+    assert verify_backchannel_logout_token_hs256(
+        logout_token_signed(good, "JWT"), secret(), ISSUER, "cid",
+        NOW, 60) is .Err(_)
+    assert verify_id_token_hs256(token, secret(), ISSUER, "cid",
+        NONCE, NOW, 60) is .Err(_)
+    // Nonce, missing events, wrong event, no sub/sid, expiry,
+    // wrong key/audience all refused.
+    let with_nonce = good.replace("\"jti\":", "\"nonce\":\"${NONCE}\",\"jti\":")
+    assert verify_backchannel_logout_token_hs256(
+        logout_token_signed(with_nonce, "logout+jwt"), secret(),
+        ISSUER, "cid", NOW, 60) is .Err(_)
+    let no_events = "{\"iss\":\"${ISSUER}\",\"aud\":\"cid\",\"sub\":\"user-1\",\"exp\":${NOW + 600},\"iat\":${NOW - 10},\"jti\":\"logout-1\"}"
+    assert verify_backchannel_logout_token_hs256(
+        logout_token_signed(no_events, "logout+jwt"), secret(),
+        ISSUER, "cid", NOW, 60) is .Err(_)
+    let wrong_event = good.replace("backchannel-logout", "frontchannel-logout")
+    assert verify_backchannel_logout_token_hs256(
+        logout_token_signed(wrong_event, "logout+jwt"), secret(),
+        ISSUER, "cid", NOW, 60) is .Err(_)
+    let no_subject = "{\"iss\":\"${ISSUER}\",\"aud\":\"cid\",\"exp\":${NOW + 600},\"iat\":${NOW - 10},\"jti\":\"logout-1\",${events}}"
+    assert verify_backchannel_logout_token_hs256(
+        logout_token_signed(no_subject, "logout+jwt"), secret(),
+        ISSUER, "cid", NOW, 60) is .Err(_)
+    assert verify_backchannel_logout_token_hs256(token, other_secret(),
+        ISSUER, "cid", NOW, 60) is .Err(_)
+    assert verify_backchannel_logout_token_hs256(token, secret(),
+        ISSUER, "other-cid", NOW, 60) is .Err(_)
+    assert verify_backchannel_logout_token_hs256(token, secret(),
+        ISSUER, "cid", NOW + 3600, 60) is .Err(_)
+    // sid-only is valid.
+    let sid_only = "{\"iss\":\"${ISSUER}\",\"aud\":\"cid\",\"sid\":\"sess-9\",\"exp\":${NOW + 600},\"iat\":${NOW - 10},\"jti\":\"logout-2\",${events}}"
+    assert verify_backchannel_logout_token_hs256(
+        logout_token_signed(sid_only, "logout+jwt"), secret(),
+        ISSUER, "cid", NOW, 60) is .Ok(v) && v.sid == "sess-9"
+    // Request body parser: form only, exactly one parameter.
+    assert parse_backchannel_logout_request(
+        "application/x-www-form-urlencoded",
+        "logout_token=${token}") is .Ok(v) && v == token
+    assert parse_backchannel_logout_request(
+        "application/json", "logout_token=${token}") is .Err(_)
+    assert parse_backchannel_logout_request(
+        "application/x-www-form-urlencoded",
+        "logout_token=${token}&extra=1") is .Err(_)
+    assert parse_backchannel_logout_request(
+        "application/x-www-form-urlencoded", "") is .Err(_)
+    // Revocation response parser.
+    let empty_ok = match http_response_context(200, "", "", "") {
+        .Ok(v) => v,
+        .Err(_) => HttpResponseContext { status: 0, content_type: "", cache_control: "", body: "" },
+    }
+    assert parse_revocation_response(empty_ok) is .Ok(_)
+    let json_ok = match http_response_context(200, "application/json", "", "{}") {
+        .Ok(v) => v, .Err(_) => empty_ok,
+    }
+    assert parse_revocation_response(json_ok) is .Ok(_)
+    let err_on_200 = match http_response_context(200, "application/json",
+        "", "{\"error\":\"invalid_client\"}") {
+        .Ok(v) => v, .Err(_) => empty_ok,
+    }
+    assert parse_revocation_response(err_on_200) is .Err(_)
+    let err_400 = match http_response_context(400, "application/json",
+        "", "{\"error\":\"unsupported_token_type\"}") {
+        .Ok(v) => v, .Err(_) => empty_ok,
+    }
+    assert parse_revocation_response(err_400) is .Err(_)
+    let html_200 = match http_response_context(200, "text/html", "", "<html>ok</html>") {
+        .Ok(v) => v, .Err(_) => empty_ok,
+    }
+    assert parse_revocation_response(html_200) is .Err(_)
+    let err_500 = match http_response_context(500, "application/json", "", "{}") {
+        .Ok(v) => v, .Err(_) => empty_ok,
+    }
+    assert parse_revocation_response(err_500) is .Err(_)
+}
+
+test "jwks cache ttl cooldown and stale window" {
+    let jwks_json = "{\"keys\":[{\"kty\":\"OKP\",\"kid\":\"key-1\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}]}"
+    let keys = match parse_jwks(jwks_json) {
+        .Ok(v) => v, .Err(_) => Vec.new<Jwk>(),
+    }
+    assert keys.len() == 1
+    let cache0 = match jwks_cache_new(ISSUER, "https://issuer.example.com/jwks") {
+        .Ok(v) => v,
+        .Err(_) => JwksCache { issuer: "", jwks_uri: "", keys: [],
+            fetched_at: 0, expires_at: 0, refresh_cooldown_until: 0 },
+    }
+    assert jwks_cache_new(ISSUER, "https://127.0.0.1/jwks") is .Err(_)
+    // Empty cache: refresh; known kid fresh: use; unknown: refresh.
+    assert jwks_cache_decision(cache0, "key-1", NOW) is .Ok(v) && v is .Refresh
+    let cache = match jwks_cache_store(cache0, keys, "max-age=600, public", NOW) {
+        .Ok(v) => v, .Err(_) => cache0,
+    }
+    assert cache.expires_at == NOW + 600
+    assert jwks_cache_decision(cache, "key-1", NOW + 10) is .Ok(v) && v is .UseCache
+    assert jwks_cache_decision(cache, "unknown-1", NOW + 10) is .Ok(v) && v is .Refresh
+    // Begin refresh: concurrent/unknown-kid decisions cool down.
+    let refreshing = match jwks_cache_begin_refresh(cache, NOW + 10) {
+        .Ok(v) => v, .Err(_) => cache,
+    }
+    assert jwks_cache_decision(refreshing, "unknown-2", NOW + 11) is .Ok(v) && v is .Cooldown
+    assert jwks_cache_decision(refreshing, "unknown-3", NOW + 69) is .Ok(v) && v is .Cooldown
+    assert jwks_cache_begin_refresh(refreshing, NOW + 11) is .Err(_)
+    // After cooldown an unknown kid may refresh again, once.
+    assert jwks_cache_decision(refreshing, "unknown-2", NOW + 71) is .Ok(v) && v is .Refresh
+    // Known kid still usable fresh during refresh cooldown.
+    assert jwks_cache_decision(refreshing, "key-1", NOW + 11) is .Ok(v) && v is .UseCache
+    // Expired known kid: refresh; stale bounded to one hour.
+    assert jwks_cache_decision(cache, "key-1", NOW + 601) is .Ok(v) && v is .Refresh
+    assert jwks_cache_may_use_stale(cache, "key-1", NOW + 601)
+    assert jwks_cache_may_use_stale(cache, "key-1", NOW + 600 + 3599)
+    assert !jwks_cache_may_use_stale(cache, "key-1", NOW + 600 + 3601)
+    assert !jwks_cache_may_use_stale(cache, "unknown-1", NOW + 10)
+    // TTL: absent defaults, huge caps, no-store already stale.
+    let defaulted = match jwks_cache_store(cache0, keys, "", NOW) {
+        .Ok(v) => v, .Err(_) => cache0,
+    }
+    assert defaulted.expires_at == NOW + 3600
+    let capped = match jwks_cache_store(cache0, keys, "max-age=999999", NOW) {
+        .Ok(v) => v, .Err(_) => cache0,
+    }
+    assert capped.expires_at == NOW + 86400
+    let no_store = match jwks_cache_store(cache0, keys, "no-store", NOW) {
+        .Ok(v) => v, .Err(_) => cache0,
+    }
+    assert no_store.expires_at == NOW
+    assert jwks_cache_decision(no_store, "key-1", NOW) is .Ok(v) && v is .Refresh
+    // Malformed inputs refused.
+    assert jwks_cache_store(cache0, Vec.new<Jwk>(), "", NOW) is .Err(_)
+    assert jwks_cache_store(cache0, keys, "max-age=-1", NOW) is .Err(_)
+    assert jwks_cache_decision(cache, "", NOW) is .Err(_)
+    assert jwks_cache_decision(cache, "bad kid", NOW) is .Err(_)
+    assert kid_cache_key("../../etc/passwd").contains("/") == false
+    assert kid_cache_key("key-1") != "key-1"
+}
+
+test "webauthn tokenbinding and extension outputs" {
+    let challenge = wa_challenge()
+    let base = "{\"type\":\"webauthn.get\",\"challenge\":\"${b64url_encode(challenge)}\",\"origin\":\"https://example.com\",\"crossOrigin\":false"
+    let not_supported = bytes_of("${base},\"tokenBinding\":{\"status\":\"not-supported\"}}")
+    let r = parse_client_data(not_supported)
+    assert r is .Ok(v) && v.token_binding_status == "not-supported"
+    let supported = bytes_of("${base},\"tokenBinding\":{\"status\":\"supported\",\"id\":\"abc\"}}")
+    assert parse_client_data(supported) is .Err(_)
+    let present = bytes_of("${base},\"tokenBinding\":{\"status\":\"present\",\"id\":\"abc\"}}")
+    assert parse_client_data(present) is .Err(_)
+    let with_id = bytes_of("${base},\"tokenBinding\":{\"status\":\"not-supported\",\"id\":\"abc\"}}")
+    assert parse_client_data(with_id) is .Err(_)
+    let bogus = bytes_of("${base},\"tokenBinding\":{\"status\":\"whatever\"}}")
+    assert parse_client_data(bogus) is .Err(_)
+    let not_object = bytes_of("${base},\"tokenBinding\":\"not-supported\"}")
+    assert parse_client_data(not_object) is .Err(_)
+    let dup = bytes_of("${base},\"tokenBinding\":{\"status\":\"not-supported\",\"status\":\"supported\"}}")
+    assert parse_client_data(dup) is .Err(_)
+    // Client extension outputs, typed.
+    let ext_r = parse_client_extension_outputs(
+        "{\"credProps\":{\"rk\":true},\"appid\":true,\"largeBlob\":{\"supported\":true}}")
+    assert ext_r is .Ok(v) && v.cred_props_present && v.cred_props_rk
+        && v.appid_used && v.large_blob_supported
+        && v.names.contains("credProps")
+    assert parse_client_extension_outputs("{\"credProps\":{\"rk\":\"yes\"}}") is .Err(_)
+    assert parse_client_extension_outputs("{\"credProps\":{\"rk\":true,\"extra\":1}}") is .Err(_)
+    assert parse_client_extension_outputs("{\"appid\":\"yes\"}") is .Err(_)
+    assert parse_client_extension_outputs("{\"largeBlob\":{\"blob\":\"not b64!\"}}") is .Err(_)
+    let unknown_r = parse_client_extension_outputs("{\"futureExt\":{\"x\":1}}")
+    assert unknown_r is .Ok(v) && v.names.contains("futureExt")
+    // Authenticator extension data: ED map parsed, empty refused.
+    let auth_data = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        auth_data.push(0)
+        i = i + 1
+    }
+    auth_data.push(0x81)
+    auth_data.push(0)
+    auth_data.push(0)
+    auth_data.push(0)
+    auth_data.push(1)
+    for b in wa_hex("a1696372656450726f7073a162726bf5") { auth_data.push(b) }
+    let parsed_r = parse_authenticator_data(auth_data)
+    assert parsed_r is .Ok(v) && v.extensions.cred_props_rk
+        && v.extensions.names.contains("credProps")
+        && v.extensions_cbor.len() > 0
+    let empty_ed = Vec.new<u8>()
+    let j: u64 = 0
+    loop {
+        if j >= 32 { break }
+        empty_ed.push(0)
+        j = j + 1
+    }
+    empty_ed.push(0x81)
+    empty_ed.push(0)
+    empty_ed.push(0)
+    empty_ed.push(0)
+    empty_ed.push(1)
+    empty_ed.push(0xa0)
+    assert parse_authenticator_data(empty_ed) is .Err(_)
 }

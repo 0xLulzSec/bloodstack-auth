@@ -9,7 +9,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, s
 
     // 1. Discovery: fetch discovery_url(issuer) over HTTPS in real
     //    code, then parse and pin the issuer.
-    let discovery_json = "{\"issuer\":\"https://issuer.example.com\",\"authorization_endpoint\":\"https://issuer.example.com/authorize\",\"token_endpoint\":\"https://issuer.example.com/token\",\"jwks_uri\":\"https://issuer.example.com/jwks\",\"userinfo_endpoint\":\"https://issuer.example.com/userinfo\",\"code_challenge_methods_supported\":[\"S256\"],\"id_token_signing_alg_values_supported\":[\"HS256\"],\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\"]}"
+    let discovery_json = "{\"issuer\":\"https://issuer.example.com\",\"authorization_endpoint\":\"https://issuer.example.com/authorize\",\"token_endpoint\":\"https://issuer.example.com/token\",\"jwks_uri\":\"https://issuer.example.com/jwks\",\"userinfo_endpoint\":\"https://issuer.example.com/userinfo\",\"code_challenge_methods_supported\":[\"S256\"],\"id_token_signing_alg_values_supported\":[\"HS256\"],\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\"],\"token_endpoint_auth_methods_supported\":[\"none\",\"client_secret_basic\"]}"
     let discovery = match parse_discovery(discovery_json, issuer) {
         .Ok(v) => v,
         .Err(m) => {
@@ -17,13 +17,20 @@ pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, s
             return
         },
     }
-    let client = client_from_discovery(
+    let client = match client_from_discovery(
         discovery,
+        .Public,
         "example-client",
         "https://app.example.com/callback",
         "",
         ["openid", "profile"],
-    )
+    ) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out("client failed: ${m}\n")?
+            return
+        },
+    }
 
     // 2. Begin: store pending server-side, bound to the browser
     //    session, then redirect the browser to pending.url.

@@ -494,7 +494,9 @@ pub fn rsa_pkcs1_v15_verify(modulus: Vec<u8>, exponent: Vec<u8>, hash_alg: str, 
     let mod_bits = bytes_bit_len(modulus)
     if mod_bits < 2048 || mod_bits > 4096 { return false }
     if modulus[modulus.len() - 1] & 1 == 0 { return false }
-    if exponent.is_empty() || exponent.len() > 8 || exponent[0] == 0 {
+    // Exponent capped at 32 bits: larger exponents are a
+    // verification-cost amplifier with no legitimate use here.
+    if exponent.is_empty() || exponent.len() > 4 || exponent[0] == 0 {
         return false
     }
     if exponent[exponent.len() - 1] & 1 == 0 { return false }
@@ -826,6 +828,9 @@ pub fn ecdsa_verify(curve_name: str, x: Vec<u8>, y: Vec<u8>, hash_alg: str, mess
 // r||s at coord_len each. Non-minimal integers, negative integers,
 // and trailing bytes are refused.
 pub fn ecdsa_der_to_raw(der: Vec<u8>, coord_len: u64) -> Result<Vec<u8>, str> {
+    if coord_len == 0 || coord_len > 1024 {
+        return .Err("ecdsa: coordinate length is out of range")
+    }
     if der.len() < 8 || der.len() > coord_len * 2 + 16 {
         return .Err("ecdsa: DER signature size is out of range")
     }
@@ -843,6 +848,7 @@ pub fn ecdsa_der_to_raw(der: Vec<u8>, coord_len: u64) -> Result<Vec<u8>, str> {
             total = total * 256 + der[pos + i].to_u64()
             i = i + 1
         }
+        if der[pos] == 0 { return .Err("ecdsa: DER length is not minimal") }
         if total < 128 { return .Err("ecdsa: DER length is not minimal") }
         if pos + len_bytes + total != der.len() {
             return .Err("ecdsa: DER length does not match the input")
@@ -899,4 +905,76 @@ pub fn ecdsa_der_to_raw(der: Vec<u8>, coord_len: u64) -> Result<Vec<u8>, str> {
     }
     if pos != der.len() { return .Err("ecdsa: DER signature has trailing bytes") }
     .Ok(out)
+}
+
+// ---------- Ed25519 point/signature canonicality ----------
+// std.crypto.ed25519_verify_bytes decides the verification
+// equation; these checks pin the parts that differ between
+// strict RFC 8032 and ZIP-215 style verifiers, so a small-order
+// or non-canonical public key, R, or S >= L is refused here
+// regardless of the std variant. The blacklist is the standard
+// set of small-order point encodings (including sign-bit and
+// non-canonical y variants).
+
+pub fn ed25519_point_valid(enc: Vec<u8>) -> bool {
+    if enc.len() != 32 { return false }
+    // y (sign bit masked) must be canonical: y < 2^255 - 19.
+    let top = enc[31] & 0x7f
+    if top == 0x7f {
+        let all_ff = true
+        let i: u64 = 0
+        loop {
+            if i >= 31 { break }
+            if enc[i] != 0xff { all_ff = false }
+            i = i + 1
+        }
+        // y >= 2^255 - 19 exactly when the low bytes are all
+        // 0xff and byte 0 is at least 0xed.
+        if all_ff && enc[0] >= 0xed { return false }
+        if enc[0] >= 0xed {
+            let rest_ff = true
+            let j: u64 = 1
+            loop {
+                if j >= 31 { break }
+                if enc[j] != 0xff { rest_ff = false }
+                j = j + 1
+            }
+            if rest_ff { return false }
+        }
+    }
+    let hex = hex_encode(enc)
+    for bad in [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "5866666666666666666666666666666666666666666666666666666666666666",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "0100000000000000000000000000000000000000000000000000000000000080",
+        "58666666666666666666666666666666666666666666666666666666666666e6",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    ] {
+        if hex == bad { return false }
+    }
+    true
+}
+
+pub fn ed25519_signature_canonical(sig: Vec<u8>) -> bool {
+    if sig.len() != 64 { return false }
+    if !ed25519_point_valid(bytes_slice(sig, 0, 32)) { return false }
+    // S must be below the group order L (little-endian compare
+    // from the most significant byte).
+    let order = hex_decode("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+    let l = match order { .Ok(v) => v, .Err(_) => return false }
+    let i: u64 = 32
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        if sig[32 + i] < l[i] { return true }
+        if sig[32 + i] > l[i] { return false }
+    }
+    false
 }

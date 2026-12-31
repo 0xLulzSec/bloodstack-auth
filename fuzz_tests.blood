@@ -112,12 +112,17 @@ test "negative webauthn assertion fails closed" {
     assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(0),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 301) is .Err(_)
-    // Replay: stored counter already at the presented counter, and
-    // a stored counter ahead of the presented one.
-    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(7),
+    // Replay on a synced credential surfaces as counter_anomaly
+    // with the counter never moving backwards; a device-bound
+    // stored record (backup eligibility mismatch) still fails.
+    let replay_r = verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(99),
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
-        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
-    assert verify_webauthn_authentication(wa_ceremony("authentication"), wa_stored(99),
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10)
+    assert replay_r is .Ok(v) && v.counter_anomaly && v.new_sign_count == 99
+    let device_bound = wa_stored(7)
+    device_bound.backup_eligible = false
+    device_bound.backup_state = false
+    assert verify_webauthn_authentication(wa_ceremony("authentication"), device_bound,
         wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
         wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
 }

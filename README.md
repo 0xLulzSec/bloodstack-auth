@@ -67,13 +67,14 @@ SHA-256, HMAC, and Ed25519 only.
 
 ## Install
 
-```bash
-blood pkg add github:0xLulzSec/bloodstack-auth@v0.4.0 --name bloodstack_auth
+No release tag exists yet for this package (local development version 0.4.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+
+```blood
+Dep { name: "bloodstack_auth", source: .Path { path: "../bloodstack-auth" }, caps: [.Random] }
 ```
 
 Grant the `Random` capability on the dependency edge; the package uses it for state, nonce, verifier, session, and CSRF entropy.
 
-Or vendor the package and add it as a path dependency in `package.blood`.
 
 ## Quick start
 
@@ -100,15 +101,20 @@ browser session, and redirect to `pending.url`:
 // sign-in on Err. The ? below is shorthand for that handling.
 let discovery = bloodstack_auth.parse_discovery(discovery_json, issuer)?
 let client = bloodstack_auth.client_from_discovery(
-    discovery, client_id, redirect_uri, client_secret, ["openid", "profile"])
+    discovery, .Confidential, client_id, redirect_uri, client_secret,
+    ["openid", "profile"])?
 let pending = bloodstack_auth.begin_auth_random(client, now, 600)?
 
 // On the callback, exactly once, then discard the pending request:
 let callback = bloodstack_auth.parse_callback(query, pending, now)?
 let exchange = bloodstack_auth.token_request(client, callback.code, pending.code_verifier)?
 // Send exchange.method/url/body over HTTPS, without following
-// redirects, then parse the response body:
-let tokens = bloodstack_auth.parse_token_response(response_body, now)?
+// redirects, then parse the response with its HTTP context
+// (status, Content-Type, Cache-Control), not the body alone:
+let ctx = bloodstack_auth.http_response_context(
+    status, content_type, cache_control, response_body)?
+let tokens = bloodstack_auth.parse_token_response_http(
+    ctx, now, true, ["openid", "profile"])?
 let claims = bloodstack_auth.verify_id_token_hs256(
     tokens.id_token, secret, issuer, client_id, pending.nonce, now, 60)?
 ```
@@ -136,8 +142,14 @@ let options = bloodstack_auth.webauthn_registration_options_json(
 // After navigator.credentials.create(), with the raw response bytes:
 let credential = bloodstack_auth.verify_webauthn_registration(
     ceremony, client_data_json, attestation_object, now, ["none"])?
-// Persist credential.credential_id, credential.public_key_cose,
-// credential.sign_count, and the backup flags against the account.
+// Persist with stored_from_registered(credential, user_id,
+// "example.com") so backup eligibility/state and rp_id are kept;
+// a changed backup_eligible or rp_id is refused at sign-in, a
+// changed backup_state and a synced-passkey counter anomaly are
+// reported in the authentication result, never silently absorbed.
+// Ceremonies default to allowed_algs ES256/EdDSA/RS256; widen
+// ceremony.allowed_algs explicitly for ES384/ES512/RS384/RS512,
+// and set ceremony.user_handle to bind the ceremony to an account.
 ```
 
 SAML request generation is `saml_begin_authn_request`, which returns
@@ -229,11 +241,35 @@ let response = bloodstack_auth.verify_saml_response_post_signed(
   and claim values throughout.
 - WebAuthn challenges are compared in constant time, origins must be
   exact matches from the ceremony allowlist with a host inside the
-  rpId scope, cross-origin ceremonies and tokenBinding members are
-  refused, reserved authenticator flag bits are refused, and a
+  rpId scope, cross-origin ceremonies are refused, tokenBinding
+  `supported`/`present` is refused while explicit `not-supported`
+  is accepted and recorded, reserved authenticator flag bits are refused, and a
   signature counter that fails to advance is refused as a possible
   cloned authenticator. CBOR decoding is strict: definite lengths,
   minimal encodings, no tags, floats, or duplicate map keys.
+- Client type is explicit (`ClientKind`): a confidential client
+  with an empty/short secret and a public client carrying a secret
+  are both refused, and `client_from_discovery` checks the kind
+  against the provider's advertised token-endpoint auth methods
+  instead of inferring it from the secret.
+- Response parsers take the HTTP context (`HttpResponseContext`):
+  a success body on an error status, a non-JSON content type, a
+  non-UTF-8 charset, or a cacheable token response (no
+  `Cache-Control: no-store`) is refused. `at_hash`/`c_hash` are
+  exposed on `Claims` and checked by the `*_bound` verifiers
+  against the access token/code they arrived with.
+- Logout is a flow, not a cookie deletion: `end_session_url`
+  builds the RP-initiated logout redirect (state required with a
+  post-logout redirect URI), `parse_post_logout_callback` binds
+  the return state, back-channel logout tokens are verified
+  (`typ: logout+jwt`, events claim, no nonce, sub and/or sid)
+  separately from ID tokens, and `parse_revocation_response`
+  refuses to read anything but HTTP 200 as revoked.
+- The JWKS cache is a state machine (`JwksCache`): TTL from
+  Cache-Control max-age (capped, no-store means stale),
+  single-flight refresh with a cooldown that doubles as the
+  unknown-kid negative cache, and stale keys usable only inside
+  a bounded window while refreshes fail.
 - SAML XML parsing refuses DOCTYPE, comments, CDATA, processing
   instructions, duplicate attributes, undeclared namespace prefixes,
   and entities beyond the five predefined ones plus numeric character
@@ -249,8 +285,9 @@ let response = bloodstack_auth.verify_saml_response_post_signed(
 - **No transport.** Fetching the discovery document and JWKS, posting
   to the token endpoint, and calling userinfo are the caller's job,
   over HTTPS with certificate verification, short timeouts, and no
-  redirect following on token requests. Cache discovery and JWKS per
-  issuer; refetch when a token names an unknown `kid`.
+  redirect following on token requests. Cache discovery per issuer; for JWKS use the
+  `JwksCache` state machine (TTL from Cache-Control, one refresh
+  per cooldown window for unknown kids, bounded stale use).
 - **No storage.** Pending state, nonce, and verifier, refresh tokens,
   and session revocation lists live in the caller's store. Pending
   requests must be single-use and bound to the browser session that
@@ -271,8 +308,10 @@ let response = bloodstack_auth.verify_saml_response_post_signed(
   self-attestation fails closed.** Packed with an x5c chain, tpm,
   android-key, android-safetynet, apple, and fido-u2f need
   certificate-chain and metadata validation, which is not
-  implemented. Authenticator extension output is parsed as CBOR and
-  exposed, not processed. There is no public-suffix list: the caller
+  implemented. Authenticator and client extension outputs are
+  parsed into a typed shape (`credProps`/`appid`/`largeBlob`
+  checked, unknown names recorded for caller policy); acting on
+  them is the caller's decision. There is no public-suffix list: the caller
   must choose an rpId that is a registrable domain. This package has
   not been tested against a real browser or hardware authenticator;
   its fixtures are generated vectors pinned in the test suite.
@@ -337,7 +376,7 @@ and the deterministic minting functions (`create_session`,
 ## Development
 
 ```sh
-blood test    # 78 tests: PKCE vector, flow, JWT incl. RS256/ES256,
+blood test    # 89 tests: PKCE vector, flow, JWT incl. RS256/ES256,
               # JWKS, RSA/ECDSA/SHA-512 vectors, session, CSRF,
               # CBOR/COSE vectors, deterministic CBOR/JWT/XML parser
               # fuzz, fail-closed WebAuthn/OIDC/SAML negatives

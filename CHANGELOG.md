@@ -5,6 +5,49 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## Unreleased
 
+- **Wave-3 remaining lanes.** Explicit `ClientKind`
+  (public/confidential, never inferred from the secret;
+  `client_from_discovery` now takes the kind, returns `Result`,
+  and checks advertised auth methods). HTTP response context
+  parsers (`HttpResponseContext`, `parse_*_http`): error status,
+  non-JSON content type, non-UTF-8 charset, and cacheable token
+  responses are refused; strict Cache-Control parsing.
+  `at_hash`/`c_hash`/`sid`/`jti` on `Claims` with
+  `validate_at_hash`/`validate_c_hash`/`check_token_hashes` and
+  `verify_id_token_*_bound` verifiers. Logout: `end_session_url`,
+  `parse_post_logout_callback`, back-channel logout request and
+  token verification (JWKS and HS256), `parse_revocation_response`,
+  and discovery logout/revocation-auth metadata. JWKS cache state
+  machine with TTL, refresh cooldown/negative cache, and bounded
+  stale use. WebAuthn: tokenBinding `not-supported` accepted and
+  recorded (`supported`/`present` refused), typed authenticator
+  and client extension outputs on registration/authentication
+  results (empty ED map refused).
+
+- **Binding hardening, wave 2 (Luna review).** Ceremony/pending
+  invariants are revalidated at verify time; WebAuthn ceremonies
+  carry `issued_at` and `allowed_algs`, `StoredCredential` carries
+  backup eligibility/state and `rp_id` (changed BE or rp_id is
+  refused, changed BS is reported, `stored_from_registered` is the
+  supported copy), and registration results label attestation
+  trust (`none`/`self`, AAGUID never authenticated here). CBOR
+  decoding has a 4096-node budget and refuses complex/long map
+  keys. Ed25519 small-order/non-canonical points and `S >= L`
+  signatures are refused before the std verifier, RSA exponents
+  are capped at 32 bits, and non-minimal DER lengths are refused.
+  OIDC: JOSE `jku/x5u/jwk/x5c/zip` headers are refused, endpoint
+  queries and non-canonical numeric/backslash URLs are refused,
+  `openid` scope is required, discovery must advertise a usable
+  id_token alg (never `none`) and the `code` response type and
+  exposes subject types plus the RFC 9207 iss flag (which then
+  makes callback `iss` mandatory), `parse_callback_url` binds the
+  callback to the pending redirect URI, token responses can be
+  checked for a required id_token and granted-scope subset,
+  `parse_userinfo` and `verify_refresh_id_token_hs256` enforce
+  subject continuity, `subject_key` keys accounts by (iss, sub),
+  and JWKS ingest validates key semantics (type, curve/point,
+  modulus/exponent, `key_ops`, no certificate material).
+
 - **Breaking: binding hardening.** `Client` gains a required
   `issuer` (filled by `client_from_discovery`); `PendingAuth`
   carries issuer/client_id/redirect_uri, `parse_callback` checks a
