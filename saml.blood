@@ -920,6 +920,10 @@ pub struct SamlResponse {
     pub conditions_not_before: i64
     pub conditions_not_on_or_after: i64
     pub audiences: Vec<str>
+    // One entry per AudienceRestriction element, in order.
+    // Every restriction must name this SP (AND semantics);
+    // `audiences` is the flattened view.
+    pub audience_restrictions: Vec<Vec<str>>
     pub recipient: str
     pub subject_not_before: i64
     pub subject_not_on_or_after: i64
@@ -1083,6 +1087,7 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
         return .Err("saml: conditions window is empty")
     }
     let audiences = Vec.new<str>()
+    let audience_restrictions = Vec.new<Vec<str>>()
     let ci: u64 = 0
     loop {
         if ci >= conditions.children.len() { break }
@@ -1096,6 +1101,7 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
         if audience_nodes.is_empty() {
             return .Err("saml: AudienceRestriction holds no Audience")
         }
+        let restriction = Vec.new<str>()
         let ai: u64 = 0
         loop {
             if ai >= audience_nodes.len() { break }
@@ -1105,9 +1111,11 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
             if audience.is_empty() || audience.len() > 1024 {
                 return .Err("saml: Audience value is malformed")
             }
-            audiences.push(audience)
+            audiences.push(audience.clone())
+            restriction.push(audience)
             ai = ai + 1
         }
+        audience_restrictions.push(restriction)
         ci = ci + 1
     }
     if audiences.is_empty() {
@@ -1153,6 +1161,15 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
             if name.is_empty() || name.len() > 512 {
                 return .Err("saml: attribute Name is malformed")
             }
+            // A repeated attribute Name is refused: two entries
+            // for one name let a reader that takes the first and
+            // a reader that takes the last disagree about the
+            // same signed assertion.
+            for existing in attributes {
+                if existing.name == name {
+                    return .Err("saml: duplicate attribute ${name}")
+                }
+            }
             let value_nodes = xml_children_named(attr_node, "AttributeValue")
             if value_nodes.len() > 64 {
                 return .Err("saml: attribute holds too many values")
@@ -1192,6 +1209,7 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
         conditions_not_before: conditions_not_before,
         conditions_not_on_or_after: conditions_not_on_or_after,
         audiences: audiences,
+        audience_restrictions: audience_restrictions,
         recipient: recipient,
         subject_not_before: subject_not_before,
         subject_not_on_or_after: subject_not_on_or_after,
@@ -1231,6 +1249,17 @@ priv fn saml_profile_checks(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, pend
     if now > pending.expires_at {
         return .Err("pending saml request has expired")
     }
+    // An empty or malformed pending request id would accept an
+    // unsolicited response whose InResponseTo is also empty.
+    // SP-initiated flow only: the pending record must carry the
+    // id this SP generated.
+    let pending_e = saml_request_id_error(pending.request_id)
+    if !pending_e.is_empty() {
+        return .Err("pending saml request id is malformed")
+    }
+    if pending.relay_state.len() > 80 || has_control(pending.relay_state) {
+        return .Err("pending saml relay state is malformed")
+    }
     let parsed_r = parse_saml_response_unverified(xml)
     let response = match parsed_r {
         .Ok(v) => v,
@@ -1253,8 +1282,17 @@ priv fn saml_profile_checks(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, pend
     if response.recipient != sp.acs_url {
         return .Err("saml: Recipient does not match the ACS url")
     }
-    if !response.audiences.contains(sp.entity_id) {
+    // AudienceRestriction elements combine with AND: every
+    // restriction must name this SP, so a restriction naming
+    // another SP refuses the assertion even when a second
+    // restriction names this one.
+    if response.audience_restrictions.is_empty() {
         return .Err("saml: audience does not include this SP")
+    }
+    for restriction in response.audience_restrictions {
+        if !restriction.contains(sp.entity_id) {
+            return .Err("saml: audience does not include this SP")
+        }
     }
     if now + skew_seconds < response.conditions_not_before
         || now - skew_seconds >= response.conditions_not_on_or_after {
@@ -1458,6 +1496,28 @@ priv fn canon_attr_value(raw: str) -> Result<str, str> {
     str_of_bytes(out)
 }
 
+// Canonical rendering of an already-decoded namespace URI:
+// escape only, never decode references a second time. The URI
+// in scope came from xml_unescape, so a literal "&lt;" inside
+// it is data, not markup, and must render as "&amp;lt;".
+priv fn canon_ns_uri(uri: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= uri.len() { break }
+        let b = uri.byte(i)
+        if b == 38 { out.push("&amp;") }
+        else if b == 60 { out.push("&lt;") }
+        else if b == 34 { out.push("&quot;") }
+        else if b == 9 { out.push("&#x9;") }
+        else if b == 10 { out.push("&#xA;") }
+        else if b == 13 { out.push("&#xD;") }
+        else { out.push(uri[i..i + 1]) }
+        i = i + 1
+    }
+    out
+}
+
 priv struct CanonOut {
     text: str
     next_pos: u64
@@ -1585,12 +1645,16 @@ priv fn canon_element(xml: str, pos: u64, anc_prefixes: Vec<str>, anc_uris: Vec<
         }
         let uri = uri_opt ?? ""
         let rendered = ns_lookup(rend_prefixes, rend_uris, prefix)
-        if rendered is .None || (rendered ?? "") != uri {
-            let uri_esc_r = canon_attr_value(uri)
-            let uri_esc = match uri_esc_r {
-                .Ok(v) => v,
-                .Err(m) => return .Err(m),
-            }
+        // An empty default namespace renders nothing unless an
+        // ancestor rendered a non-empty one that this element
+        // must cancel with xmlns="".
+        let needs_render = if uri.is_empty() {
+            !(rendered is .None) && (rendered ?? "") != ""
+        } else {
+            rendered is .None || (rendered ?? "") != uri
+        }
+        if needs_render {
+            let uri_esc = canon_ns_uri(uri)
             if prefix.is_empty() {
                 out.push(" xmlns=\"${uri_esc}\"")
             } else {
@@ -1760,7 +1824,7 @@ pub fn saml_idp_key_ec(curve: str, x: Vec<u8>, y: Vec<u8>) -> SamlIdpKey {
 }
 
 // Base64 as it appears in XMLDSig values and POST fields:
-// whitespace is ignored and missing padding is supplied, then the
+// whitespace is ignored and absent padding is supplied, then the
 // strict canonical decoder decides.
 pub fn b64_decode_ws(s: str) -> Result<Vec<u8>, str> {
     let cleaned = ""
@@ -1853,7 +1917,7 @@ priv fn verify_one_saml_signature(xml: str, parent: XmlNode, sig: XmlNode, key: 
     e = ds_child_error(canon_method, "CanonicalizationMethod")
     if !e.is_empty() { return .Err(e) }
     let canon_alg = xml_opt_attr(canon_method, "Algorithm")
-    if canon_alg != EXC_C14N && canon_alg != "${EXC_C14N}#WithComments" {
+    if canon_alg != EXC_C14N && canon_alg != "${EXC_C14N}WithComments" {
         return .Err("saml: canonicalization method is refused: ${canon_alg}")
     }
     if !canon_method.children.is_empty() {
@@ -1905,7 +1969,7 @@ priv fn verify_one_saml_signature(xml: str, parent: XmlNode, sig: XmlNode, key: 
         let alg = xml_opt_attr(transform, "Algorithm")
         if alg == "http://www.w3.org/2000/09/xmldsig#enveloped-signature" {
             seen_enveloped = true
-        } else if alg == EXC_C14N || alg == "${EXC_C14N}#WithComments" {
+        } else if alg == EXC_C14N || alg == "${EXC_C14N}WithComments" {
             seen_c14n = true
         } else {
             return .Err("saml: transform is refused: ${alg}")
@@ -1970,15 +2034,34 @@ priv fn verify_one_saml_signature(xml: str, parent: XmlNode, sig: XmlNode, key: 
 // else in the document is refused (signature-wrapping defense).
 // The pending request must be the single-use record stored when
 // the AuthnRequest was sent, bound to the browser session.
-pub fn verify_saml_response_signed(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, key: SamlIdpKey, pending: SamlPendingRequest, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
+priv fn saml_relay_state_error(pending: SamlPendingRequest, presented_relay_state: str) -> str {
+    if presented_relay_state.len() > 80
+        || has_control(presented_relay_state) {
+        return "saml: RelayState is malformed"
+    }
+    if !constant_time_eq_str(presented_relay_state, pending.relay_state) {
+        return "saml: RelayState does not match the pending request"
+    }
+    ""
+}
+
+priv fn verify_saml_response_signed_inner(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, key: SamlIdpKey, pending: SamlPendingRequest, presented_relay_state: str, check_relay_state: bool, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
     if key.kind != "rsa" && key.kind != "ec" {
         return .Err("saml: pinned IdP key kind is refused")
     }
-    let profile_r = saml_profile_checks(xml, sp, idp, pending, now, skew_seconds)
-    let response = match profile_r {
-        .Ok(v) => v,
-        .Err(m) => return .Err(m),
+    if check_relay_state {
+        let relay_e = saml_relay_state_error(pending, presented_relay_state)
+        if !relay_e.is_empty() { return .Err(relay_e) }
+    } else if !pending.relay_state.is_empty() {
+        // The pending record carries a RelayState this entry
+        // point cannot see the presented value for; refusing
+        // beats silently skipping the comparison.
+        return .Err("saml: pending RelayState present; use verify_saml_response_signed_relay")
     }
+    // Signature first, profile second: no issuer, audience,
+    // recipient, or timing detail is revealed for a response
+    // whose signature does not verify against the pinned key,
+    // so the profile checks cannot be used as an oracle.
     let doc_r = xml_parse_document(xml)
     let root = match doc_r {
         .Ok(v) => v,
@@ -2015,7 +2098,21 @@ pub fn verify_saml_response_signed(xml: str, sp: SamlSpConfig, idp: SamlIdpConfi
             .Err(m) => return .Err(m),
         }
     }
-    .Ok(response)
+    saml_profile_checks(xml, sp, idp, pending, now, skew_seconds)
+}
+
+pub fn verify_saml_response_signed(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, key: SamlIdpKey, pending: SamlPendingRequest, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
+    verify_saml_response_signed_inner(xml, sp, idp, key, pending,
+        "", false, now, skew_seconds)
+}
+
+// verify_saml_response_signed plus the RelayState comparison:
+// presented_relay_state is the form field that came back with
+// the response, compared in constant time against the pending
+// record. Use this whenever the AuthnRequest carried one.
+pub fn verify_saml_response_signed_relay(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, key: SamlIdpKey, pending: SamlPendingRequest, presented_relay_state: str, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
+    verify_saml_response_signed_inner(xml, sp, idp, key, pending,
+        presented_relay_state, true, now, skew_seconds)
 }
 
 // verify_saml_response_signed for the HTTP-POST binding field
@@ -2032,4 +2129,20 @@ pub fn verify_saml_response_post_signed(field_value: str, sp: SamlSpConfig, idp:
         .Err(_) => return .Err("saml: response is not valid utf-8"),
     }
     verify_saml_response_signed(text, sp, idp, key, pending, now, skew_seconds)
+}
+
+// HTTP-POST binding with the RelayState comparison.
+pub fn verify_saml_response_post_signed_relay(field_value: str, presented_relay_state: str, sp: SamlSpConfig, idp: SamlIdpConfig, key: SamlIdpKey, pending: SamlPendingRequest, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
+    let decoded_r = b64_decode_ws(field_value)
+    let decoded = match decoded_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let text_r = str_of_bytes(decoded)
+    let text = match text_r {
+        .Ok(v) => v,
+        .Err(_) => return .Err("saml: response is not valid utf-8"),
+    }
+    verify_saml_response_signed_relay(text, sp, idp, key, pending,
+        presented_relay_state, now, skew_seconds)
 }

@@ -73,6 +73,23 @@ No release tag exists yet for this package (local development version 0.4.0), so
 Dep { name: "bloodstack_auth", source: .Path { path: "../bloodstack-auth" }, caps: [.Random] }
 ```
 
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-auth` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-auth"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-auth/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
+
 Grant the `Random` capability on the dependency edge; the package uses it for state, nonce, verifier, session, and CSRF entropy.
 
 
@@ -161,8 +178,8 @@ taken from the message itself):
 ```blood
 let idp_key = bloodstack_auth.saml_idp_key_rsa(idp_modulus, idp_exponent)
 // or bloodstack_auth.saml_idp_key_ec("P-256", idp_x, idp_y)
-let response = bloodstack_auth.verify_saml_response_post_signed(
-    saml_response_field, sp, idp, idp_key, pending, now, 60)?
+let response = bloodstack_auth.verify_saml_response_post_signed_relay(
+    saml_response_field, relay_state_field, sp, idp, idp_key, pending, now, 60)?
 // response.name_id, response.session_index, response.attributes
 ```
 
@@ -266,10 +283,11 @@ let response = bloodstack_auth.verify_saml_response_post_signed(
   separately from ID tokens, and `parse_revocation_response`
   refuses to read anything but HTTP 200 as revoked.
 - The JWKS cache is a state machine (`JwksCache`): TTL from
-  Cache-Control max-age (capped, no-store means stale),
-  single-flight refresh with a cooldown that doubles as the
-  unknown-kid negative cache, and stale keys usable only inside
-  a bounded window while refreshes fail.
+  Cache-Control max-age (capped; no-store means immediately
+  stale with no stale window), single-flight refresh with a
+  cooldown that doubles as the unknown-kid negative cache and
+  survives storing freshly fetched keys, and stale keys usable
+  only inside a bounded window while refreshes fail.
 - SAML XML parsing refuses DOCTYPE, comments, CDATA, processing
   instructions, duplicate attributes, undeclared namespace prefixes,
   and entities beyond the five predefined ones plus numeric character
@@ -279,6 +297,11 @@ let response = bloodstack_auth.verify_saml_response_post_signed(
   Signature present must verify, and a Signature anywhere except as
   a direct child of Response or Assertion is refused
   (signature-wrapping defense). KeyInfo in the message is ignored.
+  Signature verification runs before the profile checks, every
+  `AudienceRestriction` must name this SP, an unsolicited response
+  (empty pending request id) is refused, duplicate attribute names
+  are refused, and the RelayState returned with the response is
+  compared against the pending record.
 
 ## Limits, stated plainly
 
@@ -376,7 +399,7 @@ and the deterministic minting functions (`create_session`,
 ## Development
 
 ```sh
-blood test    # 89 tests: PKCE vector, flow, JWT incl. RS256/ES256,
+blood test    # 96 tests: PKCE vector, flow, JWT incl. RS256/ES256,
               # JWKS, RSA/ECDSA/SHA-512 vectors, session, CSRF,
               # CBOR/COSE vectors, deterministic CBOR/JWT/XML parser
               # fuzz, fail-closed WebAuthn/OIDC/SAML negatives

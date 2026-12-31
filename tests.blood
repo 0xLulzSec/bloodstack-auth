@@ -777,7 +777,7 @@ fn saml_idp() -> SamlIdpConfig {
 fn saml_pending() -> SamlPendingRequest {
     SamlPendingRequest {
         request_id: "_req12345678",
-        relay_state: "relay-1",
+        relay_state: "",
         expires_at: NOW + 600,
     }
 }
@@ -2195,7 +2195,7 @@ test "backchannel logout token and revocation response parsers" {
         NOW, 60) is .Err(_)
     assert verify_id_token_hs256(token, secret(), ISSUER, "cid",
         NONCE, NOW, 60) is .Err(_)
-    // Nonce, missing events, wrong event, no sub/sid, expiry,
+    // Nonce, absent events, wrong event, no sub/sid, expiry,
     // wrong key/audience all refused.
     let with_nonce = good.replace("\"jti\":", "\"nonce\":\"${NONCE}\",\"jti\":")
     assert verify_backchannel_logout_token_hs256(
@@ -2274,7 +2274,7 @@ test "jwks cache ttl cooldown and stale window" {
     let cache0 = match jwks_cache_new(ISSUER, "https://issuer.example.com/jwks") {
         .Ok(v) => v,
         .Err(_) => JwksCache { issuer: "", jwks_uri: "", keys: [],
-            fetched_at: 0, expires_at: 0, refresh_cooldown_until: 0 },
+            fetched_at: 0, expires_at: 0, refresh_cooldown_until: 0, stale_until: 0 },
     }
     assert jwks_cache_new(ISSUER, "https://127.0.0.1/jwks") is .Err(_)
     // Empty cache: refresh; known kid fresh: use; unknown: refresh.
@@ -2387,4 +2387,204 @@ test "webauthn tokenbinding and extension outputs" {
     empty_ed.push(1)
     empty_ed.push(0xa0)
     assert parse_authenticator_data(empty_ed) is .Err(_)
+}
+
+test "audit ed25519 small order and base point" {
+    // Every small-order encoding is refused, including all
+    // four order-8 points and their sign-bit variants.
+    for bad in [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "0100000000000000000000000000000000000000000000000000000000000080",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+    ] {
+        assert !ed25519_point_valid(wa_hex(bad))
+    }
+    // The prime-order base point B is a valid point encoding.
+    assert ed25519_point_valid(wa_hex(
+        "5866666666666666666666666666666666666666666666666666666666666666"))
+    assert ed25519_point_valid(wa_hex(
+        "58666666666666666666666666666666666666666666666666666666666666e6"))
+}
+
+test "audit discovery ssrf ipv6 and mixed radix" {
+    for bad in [
+        "https://[0::1]/", "https://[::1]/", "https://[::]/",
+        "https://[0:0:0:0:0:ffff:a9fe:a9fe]/",
+        "https://[::ffff:a9fe:a9fe]/",
+        "https://[64:ff9b::a9fe:a9fe]/",
+        "https://[64:ff9b:1::a9fe:a9fe]/",
+        "https://[fe80::1]/", "https://[fd00:ec2::254]/",
+        "https://[ff02::1]/", "https://[2001:db8::1]/",
+        "https://[2002:7f00:1::]/", "https://[2001::1]/",
+        "https://[3fff::1]/", "https://[5f00::1]/",
+        "https://127.0.0.0x1/", "https://169.254.0xa9.0xfe/",
+        "https://0x7f.0.0.1/", "https://0177.0.0.1/",
+        "https://127.1/", "https://2130706433/",
+        "https://localhost./", "https://127.0.0.1./",
+        "https://100.64.0.1/", "https://[2606:4700:4700::1111",
+    ] {
+        assert discovery_url(bad) is .Err(_)
+    }
+    assert discovery_url("https://[2606:4700:4700::1111]/") is .Ok(_)
+    assert discovery_url("https://8.8.8.8/") is .Ok(_)
+    assert discovery_url("https://issuer.example.com/") is .Ok(_)
+}
+
+test "audit jwks cooldown survives store and no-store stale" {
+    let jwks_json = "{\"keys\":[{\"kty\":\"OKP\",\"kid\":\"key-1\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}]}"
+    let keys = match parse_jwks(jwks_json) {
+        .Ok(v) => v, .Err(_) => Vec.new<Jwk>(),
+    }
+    let cache0 = match jwks_cache_new(ISSUER, "https://issuer.example.com/jwks") {
+        .Ok(v) => v,
+        .Err(_) => JwksCache { issuer: "", jwks_uri: "", keys: [],
+            fetched_at: 0, expires_at: 0, refresh_cooldown_until: 0,
+            stale_until: 0 },
+    }
+    // Unknown-kid refresh begins, keys are stored inside the
+    // cooldown: the negative cache must survive the store.
+    let refreshing = match jwks_cache_begin_refresh(cache0, NOW) {
+        .Ok(v) => v, .Err(_) => cache0,
+    }
+    let stored = match jwks_cache_store(refreshing, keys, "max-age=600", NOW + 5) {
+        .Ok(v) => v, .Err(_) => cache0,
+    }
+    assert stored.refresh_cooldown_until == NOW + 60
+    assert jwks_cache_decision(stored, "unknown-9", NOW + 6) is .Ok(v) && v is .Cooldown
+    assert jwks_cache_decision(stored, "key-1", NOW + 6) is .Ok(v) && v is .UseCache
+    assert jwks_cache_decision(stored, "unknown-9", NOW + 61) is .Ok(v) && v is .Refresh
+    // no-store: immediately stale and never usable stale.
+    let no_store = match jwks_cache_store(cache0, keys, "no-store", NOW) {
+        .Ok(v) => v, .Err(_) => cache0,
+    }
+    assert !jwks_cache_may_use_stale(no_store, "key-1", NOW)
+    assert !jwks_cache_may_use_stale(no_store, "key-1", NOW + 60)
+    assert !jwks_cache_may_use_stale(no_store, "key-1", NOW + 3599)
+}
+
+test "audit session max size fits cookie budget" {
+    let key = bytes_of("session-key-material-0123456789abcdef012345")
+    let subject = ""
+    let i: u64 = 0
+    loop {
+        if i >= 255 { break }
+        subject.push("s")
+        i = i + 1
+    }
+    let data = ""
+    i = 0
+    loop {
+        if i >= 1900 { break }
+        data.push("d")
+        i = i + 1
+    }
+    let entropy = Vec.new<u8>()
+    i = 0
+    loop {
+        if i >= 64 { break }
+        entropy.push((i + 1).to_u8())
+        i = i + 1
+    }
+    let created = create_session(key, "__Host-session", subject, data,
+        entropy, NOW, 3600)
+    assert created is .Ok(v) && v.len() <= 4096
+    let value = match created { .Ok(v) => v, .Err(_) => "" }
+    assert verify_session(key, "__Host-session", value, NOW + 10) is .Ok(v)
+        && v.data.len() == 1900 && v.subject.len() == 255
+    assert create_session(key, "__Host-session", "user-1", "${data}x",
+        entropy, NOW, 3600) is .Err(_)
+}
+
+test "audit webauthn ceremony user handle binding" {
+    let ceremony = wa_ceremony("authentication")
+    ceremony.user_handle = bytes_of("user-99")
+    assert verify_webauthn_authentication(ceremony, wa_stored(0),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(m)
+        && m.contains("ceremony user handle")
+    let matching = wa_ceremony("authentication")
+    matching.user_handle = bytes_of("user-42")
+    assert verify_webauthn_authentication(matching, wa_stored(0),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Ok(_)
+}
+
+test "audit saml audience and relay unsolicited duplicate oracle" {
+    // Two AudienceRestriction elements: one names this SP, the
+    // other names a different SP. AND semantics refuse it.
+    let two_restrictions = saml_good_xml().replace(
+        "</saml:AudienceRestriction></saml:Conditions>",
+        "</saml:AudienceRestriction><saml:AudienceRestriction><saml:Audience>https://other.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions>")
+    assert verify_saml_response(two_restrictions, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("audience")
+    // Unsolicited: empty pending id with empty InResponseTo.
+    let unsolicited = saml_response_xml(
+        "https://idp.example.com/entity", "https://app.example.com/saml/acs",
+        "", "https://app.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2030-01-01T00:10:00Z", true)
+    let empty_pending = SamlPendingRequest {
+        request_id: "", relay_state: "", expires_at: NOW + 600 }
+    assert verify_saml_response(unsolicited, saml_sp(), saml_idp(),
+        empty_pending, NOW + 60, 60) is .Err(m) && m.contains("pending")
+    // Duplicate attribute Name is refused at parse time.
+    let dup_attr = saml_good_xml().replace(
+        "<saml:Attribute Name=\"groups\">",
+        "<saml:Attribute Name=\"email\"><saml:AttributeValue>evil@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\">")
+    assert parse_saml_response_unverified(dup_attr) is .Err(m)
+        && m.contains("duplicate attribute")
+    // RelayState: signed doc, pending carries one.
+    let key = saml_idp_key_rsa(wa_hex(RSA_N_HEX), wa_hex("010001"))
+    let relay_pending = SamlPendingRequest {
+        request_id: "_req12345678", relay_state: "relay-1",
+        expires_at: NOW + 600 }
+    assert verify_saml_response_signed_relay(SAML_DOC_ASSERT_RSA,
+        saml_sp(), saml_idp(), key, relay_pending, "relay-1",
+        NOW + 60, 60) is .Ok(_)
+    assert verify_saml_response_signed_relay(SAML_DOC_ASSERT_RSA,
+        saml_sp(), saml_idp(), key, relay_pending, "relay-2",
+        NOW + 60, 60) is .Err(m) && m.contains("RelayState")
+    assert verify_saml_response_signed(SAML_DOC_ASSERT_RSA,
+        saml_sp(), saml_idp(), key, relay_pending,
+        NOW + 60, 60) is .Err(m) && m.contains("RelayState")
+    // Oracle: a tampered audience fails on the signature, and
+    // the error reveals no audience/profile detail.
+    let tampered = SAML_DOC_ASSERT_RSA.replace(
+        "<saml:Audience>https://app.example.com/saml</saml:Audience>",
+        "<saml:Audience>https://other.example.com/saml</saml:Audience>")
+    let oracle = verify_saml_response_signed(tampered, saml_sp(),
+        saml_idp(), key, saml_pending(), NOW + 60, 60)
+    assert oracle is .Err(m) && m.contains("digest")
+        && !m.contains("audience")
+    // WithComments canonicalization URI uses a single '#':
+    // the double-'#' spelling is refused, the correct one is
+    // accepted through signature verification of the same doc
+    // shape (digest covers SignedInfo, so acceptance here is
+    // checked at the algorithm gate via a tampered doc).
+    let double_hash = SAML_DOC_ASSERT_RSA.replace(
+        "http://www.w3.org/2001/10/xml-exc-c14n#\"/>",
+        "http://www.w3.org/2001/10/xml-exc-c14n##WithComments\"/>")
+    assert verify_saml_response_signed(double_hash, saml_sp(),
+        saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("canonicalization")
+}
+
+test "audit saml c14n withcomments uri spelling" {
+    let key = saml_idp_key_rsa(wa_hex(RSA_N_HEX), wa_hex("010001"))
+    // Correct single-'#' WithComments URI passes the algorithm
+    // gate (the signature then fails, because SignedInfo changed).
+    let with_comments = SAML_DOC_ASSERT_RSA.replace(
+        "http://www.w3.org/2001/10/xml-exc-c14n#\"/>",
+        "http://www.w3.org/2001/10/xml-exc-c14n#WithComments\"/>")
+    assert verify_saml_response_signed(with_comments, saml_sp(),
+        saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(m)
+        && !m.contains("canonicalization method is refused")
 }

@@ -1593,6 +1593,22 @@ pub fn verify_webauthn_authentication(ceremony: WebAuthnCeremony, stored: Stored
     if presented_user_handle.len() > 64 {
         return .Err("presented user handle is too long")
     }
+    // A ceremony bound to a user (the allowCredentials /
+    // account-scoped flow) must name that same user: the stored
+    // credential and any presented handle are both checked
+    // against ceremony.user_handle, never silently ignored.
+    if ceremony.user_handle.len() > 64 {
+        return .Err("ceremony user handle is too long")
+    }
+    if !ceremony.user_handle.is_empty()
+        && !constant_time_eq(ceremony.user_handle, stored.user_handle) {
+        return .Err("ceremony user handle does not match the stored credential")
+    }
+    if !ceremony.user_handle.is_empty()
+        && !presented_user_handle.is_empty()
+        && !constant_time_eq(ceremony.user_handle, presented_user_handle) {
+        return .Err("ceremony user handle does not match the presented handle")
+    }
     if !presented_user_handle.is_empty() && !stored.user_handle.is_empty()
         && !constant_time_eq(presented_user_handle, stored.user_handle) {
         return .Err("presented user handle does not match the stored credential")

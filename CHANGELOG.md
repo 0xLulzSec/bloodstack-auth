@@ -5,6 +5,26 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## Unreleased
 
+- **Audit hardening.** Ed25519 point validation now refuses all
+  small-order encodings (including the four order-8 points; the
+  hex comparison is case-normalized) and accepts the prime-order
+  base point. Discovery/JWKS host classification expands IPv6
+  literals and refuses non-global forms plus mixed-radix numeric
+  IPv4 spellings. SAML: signature verification precedes profile
+  checks, `AudienceRestriction` elements combine with AND,
+  unsolicited responses and duplicate attribute names are
+  refused, RelayState is compared via the new
+  `verify_saml_response_signed_relay` /
+  `verify_saml_response_post_signed_relay` entry points, and
+  exclusive-c14n handles the WithComments URI, namespace-URI
+  escaping, and empty default namespaces correctly. JWKS cache
+  stores preserve an active refresh cooldown and `no-store`
+  keys get no stale window (`JwksCache.stale_until`). Session
+  data is capped at 1900 bytes so a maximum-size value always
+  fits the 4096-byte cookie budget. WebAuthn authentication
+  checks `ceremony.user_handle` against the stored and
+  presented handles.
+
 - **Wave-3 remaining lanes.** Explicit `ClientKind`
   (public/confidential, never inferred from the secret;
   `client_from_discovery` now takes the kind, returns `Result`,
