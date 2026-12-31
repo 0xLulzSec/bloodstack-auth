@@ -32,6 +32,16 @@ validates every message, and the caller moves bytes over HTTPS.
   their own expiry, a double-submit comparison, exact Origin checking,
   and Fetch Metadata (`Sec-Fetch-Site`) checking.
 
+## Install
+
+```bash
+blood pkg add github:0xLulzSec/bloodstack-auth@v0.1.0 --name bloodstack_auth
+```
+
+Grant the `Random` capability on the dependency edge; the package uses it for state, nonce, verifier, session, and CSRF entropy.
+
+Or vendor the package and add it as a path dependency in `package.blood`.
+
 ## Quick start
 
 Add the package as a path dependency and grant it the Random

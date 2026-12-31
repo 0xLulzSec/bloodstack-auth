@@ -1,6 +1,9 @@
+/// OAuth 2.0 with PKCE, OpenID Connect, signed session cookies, and CSRF tokens for Blood applications.
 Package {
     name: "bloodstack_auth"
     version: "0.1.0"
+    toolchain: "0.0.28"
     entry: "bloodstack_auth.main"
     caps: [.Stdio, .Random]
+    deps: []
 }
