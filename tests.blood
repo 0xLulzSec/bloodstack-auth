@@ -261,7 +261,7 @@ test "alg confusion fails closed" {
     // RS256 header carrying a valid HMAC signature must still fail.
     let rs_header = b64url_encode(bytes_of("{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"key-1\"}"))
     let input = "${rs_header}.${body}"
-    let mac = b64url_encode(vec_of_32(std.crypto.hmac_sha256(secret(), bytes_of(input))))
+    let mac = b64url_encode(hmac_sha256_digest(secret(), bytes_of(input)))
     let r = verify_id_token_hs256("${input}.${mac}", secret(), ISSUER, "cid", NONCE, NOW, 60)
     assert r is .Err(m) && m.contains("unsupported id_token alg RS256")
 }
@@ -369,6 +369,56 @@ test "session key rotation" {
     let only_new = Vec.new<Vec<u8>>()
     only_new.push(secret())
     assert verify_session_keys(only_new, "__Host-session", value, NOW + 10) is .Err(_)
+}
+
+test "canonical session and csrf golden vectors" {
+    // Pinned wire vectors for the canonical v1 format: any
+    // conforming implementation mints exactly these strings from
+    // these inputs, and verifies strings minted by any other.
+    let key = bytes_of("canonical-test-key-material-0123456789ab")
+    let r = create_session(key, "__Host-session", "user-1", "role=admin", ent(7), 1893456000, 3600)
+    assert r is .Ok(v) && v == "v1.MQoxODkzNDU2MDAwCjE4OTM0NTk2MDAKQndnSkNnc01EUTRQRUJFU0V4UVZGaGNZR1JvYkhCMGVIeUFoSWlNa0pTWQpkWE5sY2kweApjbTlzWlQxaFpHMXBiZw.fSH4arXXPQB1kiy5Nk39xh-uMHV1I8nhtCQ8IE5uUFY"
+    let verified = verify_session(key, "__Host-session", "v1.MQoxODkzNDU2MDAwCjE4OTM0NTk2MDAKQndnSkNnc01EUTRQRUJFU0V4UVZGaGNZR1JvYkhCMGVIeUFoSWlNa0pTWQpkWE5sY2kweApjbTlzWlQxaFpHMXBiZw.fSH4arXXPQB1kiy5Nk39xh-uMHV1I8nhtCQ8IE5uUFY", 1893456100)
+    assert verified is .Ok(v) && v.subject == "user-1" && v.data == "role=admin"
+        && v.session_id == "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY"
+        && v.issued_at == 1893456000 && v.expires_at == 1893459600
+    let empty_data = verify_session(key, "__Host-session", "v1.MQoxODkzNDU2MDAwCjE4OTM0NTk2MDAKQndnSkNnc01EUTRQRUJFU0V4UVZGaGNZR1JvYkhCMGVIeUFoSWlNa0pTWQpkWE5sY2kweAo.1ZQJywBTdCq3jSQkixnCEgBweX7Mv6qZpCSqVBhbRNs", 1893456100)
+    assert empty_data is .Ok(v) && v.data == ""
+    let sid = "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY"
+    let csrf_r = csrf_token(key, sid, ent(21), 1893456000, 3600)
+    assert csrf_r is .Ok(v) && v == "v1.1893459600.FRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ.MfXMaFGLQqrVATBt8LeN_ZlYddzRZtVFBURia18SGIY"
+    assert verify_csrf(key, sid, "v1.1893459600.FRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ.MfXMaFGLQqrVATBt8LeN_ZlYddzRZtVFBURia18SGIY", 1893456100)
+    assert !verify_csrf(key, b64url_encode(ent(55)), "v1.1893459600.FRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ.MfXMaFGLQqrVATBt8LeN_ZlYddzRZtVFBURia18SGIY", 1893456100)
+    assert !verify_csrf(bytes_of("other-key-material-0123456789abcdef0123"), sid, "v1.1893459600.FRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ.MfXMaFGLQqrVATBt8LeN_ZlYddzRZtVFBURia18SGIY", 1893456100)
+    assert !verify_csrf(key, sid, "v1.1893459600.FRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ.MfXMaFGLQqrVATBt8LeN_ZlYddzRZtVFBURia18SGIY", 1893459600)
+}
+
+test "canonical session rotation and rejection" {
+    let old_key = bytes_of("old-key-material-0123456789abcdef012345")
+    let new_key = bytes_of("new-key-material-0123456789abcdef012345")
+    let r = create_session(old_key, "__Host-session", "user-7", "role=user", ent(7), 1893456000, 3600)
+    let value = match r { .Ok(v) => v, .Err(_) => "" }
+    assert !value.is_empty()
+    assert verify_session(new_key, "__Host-session", value, 1893456100) is .Err(_)
+    assert verify_session(old_key, "other-cookie", value, 1893456100) is .Err(_)
+    assert verify_session(old_key, "__Host-session", value, 1893459600) is .Err(_)
+    assert verify_session(old_key, "__Host-session", "${value}x", 1893456100) is .Err(_)
+    assert create_session(bytes_of("short"), "__Host-session", "user-7", "", ent(7), 1893456000, 3600) is .Err(_)
+    assert create_session(old_key, "__Host-session", "user-7", "", ent(7), 1893456000, 30) is .Err(_)
+    assert create_session(old_key, "__Host-session", "user-7", "", Vec.filled<u8>(32, 7), 1893456000, 3600) is .Err(_)
+    let keys = Vec.new<Vec<u8>>()
+    keys.push(new_key.clone())
+    keys.push(old_key.clone())
+    let rotated_r = rotate_session(keys, "__Host-session", value, ent(41), 1893456100, 3600)
+    let rotated = match rotated_r { .Ok(v) => v, .Err(_) => "" }
+    assert !rotated.is_empty() && rotated != value
+    let verified = verify_session(new_key, "__Host-session", rotated, 1893456200)
+    assert verified is .Ok(v) && v.subject == "user-7" && v.data == "role=user"
+        && v.session_id == b64url_encode(ent(41))
+    assert verify_session(old_key, "__Host-session", rotated, 1893456200) is .Err(_)
+    assert verify_double_submit(b64url_encode(ent(3)), b64url_encode(ent(3)))
+    assert !verify_double_submit(b64url_encode(ent(3)), b64url_encode(ent(9)))
+    assert !verify_double_submit("short", "short")
 }
 
 test "cookie headers" {
@@ -1142,4 +1192,357 @@ test "saml pretty-printed assertion verifies" {
         "http://www.w3.org/2001/04/xmlenc#sha256",
         "http://www.w3.org/2000/09/xmldsig#sha1")
     assert verify_saml_response_signed(sha1, saml_sp(), saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(_)
+}
+
+// ---------- interop fixtures (examples/interop_check.py) ----------
+// Every literal below is recomputed independently by the Python
+// stdlib harness; keep the two in step.
+
+test "interop rfc7515 hs256 jws" {
+    let token = "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let header_r = jwt_header(token)
+    assert header_r is .Ok(v) && v.alg == "HS256" && v.typ == "JWT"
+    let key_r = b64url_decode("AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow")
+    let key = match key_r { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    assert key.len() == 64
+    let input = "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ"
+    let mac = hmac_sha256_digest(key, bytes_of(input))
+    assert b64url_encode(mac) == "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+}
+
+test "interop python hs256 token and blood signature bytes" {
+    // Signed by Python hmac/hashlib with header keys in another order.
+    let py_token = "eyJ0eXAiOiJKV1QiLCJraWQiOiJweS0xIiwiYWxnIjoiSFMyNTYifQ.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLmNvbSIsInN1YiI6InVzZXItMSIsImF1ZCI6ImNpZCIsImV4cCI6MTg5MzQ1OTYwMCwiaWF0IjoxODkzNDU1OTkwLCJub25jZSI6Im5vbmNlLXZhbHVlLTAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5IiwiZW1haWwiOiJhQGV4YW1wbGUuY29tIn0.A0Ez7_z8isdrVfgWeuFU5ZFFk8MTea9cW9_32ORzGf4"
+    let r = verify_id_token_hs256(py_token, secret(), ISSUER, "cid", NONCE, NOW, 60)
+    assert r is .Ok(v) && v.sub == "user-1" && v.email == "a@example.com"
+    // Blood signing the same payload must match Python byte for byte.
+    let blood_r = sign_jwt_hs256(payload(NOW + 3600, NOW - 10), secret(), "key-1")
+    assert blood_r is .Ok(v) && v == "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImtleS0xIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLmNvbSIsInN1YiI6InVzZXItMSIsImF1ZCI6ImNpZCIsImV4cCI6MTg5MzQ1OTYwMCwiaWF0IjoxODkzNDU1OTkwLCJub25jZSI6Im5vbmNlLXZhbHVlLTAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5IiwiZW1haWwiOiJhQGV4YW1wbGUuY29tIn0.xM9_D_Qy02W3cSnjUduY8-oZ7nMEEnkmKIR_TiENFQI"
+}
+
+test "interop pkce second pair" {
+    let r = pkce_challenge_s256("interop-verifier-0123456789-._~ABCDEFGHIJKLMNOPQ")
+    assert r is .Ok(v) && v == "7WPwm9vCT2Bd-5icBN-5wnEzwEmBxvLXtmbMGt0O-NQ"
+    assert pkce_verify_s256("interop-verifier-0123456789-._~ABCDEFGHIJKLMNOPQ",
+        "7WPwm9vCT2Bd-5icBN-5wnEzwEmBxvLXtmbMGt0O-NQ")
+}
+
+test "interop oidc discovery fixture" {
+    let doc = "{\"authorization_endpoint\":\"https://issuer.example.com/authorize\",\"claims_supported\":[\"sub\",\"iss\",\"aud\",\"exp\",\"iat\",\"nonce\",\"email\"],\"code_challenge_methods_supported\":[\"S256\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"id_token_signing_alg_values_supported\":[\"HS256\",\"EdDSA\",\"RS256\"],\"issuer\":\"https://issuer.example.com\",\"jwks_uri\":\"https://issuer.example.com/jwks\",\"response_types_supported\":[\"code\"],\"revocation_endpoint\":\"https://issuer.example.com/revoke\",\"scopes_supported\":[\"openid\",\"profile\",\"email\"],\"token_endpoint\":\"https://issuer.example.com/token\",\"userinfo_endpoint\":\"https://issuer.example.com/userinfo\"}"
+    let r = parse_discovery(doc, ISSUER)
+    assert r is .Ok(v) && v.token_endpoint == "https://issuer.example.com/token"
+        && v.id_token_signing_algs.contains("RS256")
+    let d = match parse_discovery(doc, ISSUER) { .Ok(v) => v, .Err(m) => Discovery { issuer: m, authorization_endpoint: "", token_endpoint: "", jwks_uri: "", userinfo_endpoint: "", revocation_endpoint: "", end_session_endpoint: "", code_challenge_methods: [], id_token_signing_algs: [], scopes_supported: [], token_endpoint_auth_methods: [] } }
+    let c = client_from_discovery(d, "cid", "https://app.example.com/callback", "", ["openid"])
+    assert c.authorization_endpoint == "https://issuer.example.com/authorize"
+}
+
+test "interop rfc8037 eddsa token and cose key" {
+    // Signed in Python with the RFC 8037 private key (pure-Python
+    // Ed25519 in the harness); verified here against its public key.
+    let token = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6InJmYzgwMzcifQ.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLmNvbSIsInN1YiI6InVzZXItMSIsImF1ZCI6ImNpZCIsImV4cCI6MTg5MzQ1OTYwMCwiaWF0IjoxODkzNDU1OTkwLCJub25jZSI6Im5vbmNlLXZhbHVlLTAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5IiwiZW1haWwiOiJhQGV4YW1wbGUuY29tIn0.u2zd8SJ9NVZV7Vzfm3gziq5t4hi-mZR2JIvGuWUIiX9afwgtTIZBB9fYGUv9wS0qDMYOB7lG0YWmZDkPtip8Dw"
+    let pub_r = b64url_decode("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo")
+    let pub_key = match pub_r { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    assert pub_key.len() == 32 && hex_encode(pub_key) == "D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A"
+    let r = verify_id_token_eddsa(token, pub_key, ISSUER, "cid", NONCE, NOW, 60)
+    assert r is .Ok(v) && v.sub == "user-1"
+    let cose_r = parse_cose_key(wa_hex("a4010103272006215820d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+    assert cose_r is .Ok(v) && v.alg == -8 && constant_time_eq(v.x, pub_key)
+}
+
+test "interop webauthn attestation cbor fixture" {
+    // CBOR-encoded by the Python harness (fmt none, example.com).
+    let att = wa_hex("a363666d74646e6f6e656761747453746d74a06861757468446174615871a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d00000000000000000000000000000000000000000010101112131415161718191a1b1c1d1e1fa4010103272006215820d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    let decoded_r = cbor_decode(att)
+    assert decoded_r is .Ok(v) && v.kind == "map" && v.keys.len() == 3
+    let r = verify_webauthn_registration(wa_ceremony(),
+        bytes_of(WA_CLIENT_CREATE), att, NOW + 10, ["none"])
+    assert r is .Ok(v) && v.attestation_format == "none"
+        && v.cose_key.alg == -8 && v.credential_id.len() == 16
+}
+
+// ---------- negative vectors: tamper, truncation, malformed ----------
+// Every mutation below must fail closed. Loops cover each position
+// and each proper prefix, not just hand-picked examples.
+
+fn flip_char(s: str, pos: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        buf.push_byte(if i == pos { if b == 65 { 66 } else { 65 } } else { b })
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+test "negative jwt every flip and truncation refused" {
+    let token = signed(payload(NOW + 3600, NOW - 10))
+    assert verify_id_token_hs256(token, secret(), ISSUER, "cid", NONCE, NOW, 60) is .Ok(_)
+    let i: u64 = 0
+    loop {
+        if i >= token.len() { break }
+        assert verify_id_token_hs256(flip_char(token, i), secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+        assert verify_id_token_hs256(token[0..i].clone(), secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+        i = i + 1
+    }
+    assert verify_id_token_hs256("${token}.extra", secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    assert verify_id_token_hs256("${token}=", secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    assert verify_id_token_hs256("", secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    assert verify_id_token_hs256("..", secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    assert verify_id_token_hs256("a.b.c", secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    assert verify_id_token_hs256("${token}\r\nX-Injected: 1", secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    // Deterministic pseudo-random single-character mutations.
+    let state: u64 = 88172645463325252
+    let round: u64 = 0
+    loop {
+        if round >= 200 { break }
+        state = (state % 4294967296) * 1664525 + 1013904223
+        let pos = (state >> 33) % token.len()
+        let mutated = flip_char(token, pos)
+        assert verify_id_token_hs256(mutated, secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+        round = round + 1
+    }
+}
+
+test "negative session and csrf every flip and truncation refused" {
+    let r = create_session(secret(), "__Host-session", "user-1", "role=admin", ent(7), NOW, 3600)
+    let value = match r { .Ok(v) => v, .Err(_) => "" }
+    assert verify_session(secret(), "__Host-session", value, NOW + 10) is .Ok(_)
+    let i: u64 = 0
+    loop {
+        if i >= value.len() { break }
+        assert verify_session(secret(), "__Host-session", flip_char(value, i), NOW + 10) is .Err(_)
+        assert verify_session(secret(), "__Host-session", value[0..i].clone(), NOW + 10) is .Err(_)
+        i = i + 1
+    }
+    assert verify_session(secret(), "__Host-session", "${value}.x", NOW + 10) is .Err(_)
+    assert verify_session(secret(), "other-cookie", value, NOW + 10) is .Err(_)
+    assert verify_session(other_secret(), "__Host-session", value, NOW + 10) is .Err(_)
+    let sid = b64url_encode(ent(7))
+    let csrf_r = csrf_token(secret(), sid, ent(21), NOW, 3600)
+    let token = match csrf_r { .Ok(v) => v, .Err(_) => "" }
+    assert verify_csrf(secret(), sid, token, NOW + 10)
+    i = 0
+    loop {
+        if i >= token.len() { break }
+        assert !verify_csrf(secret(), sid, flip_char(token, i), NOW + 10)
+        assert !verify_csrf(secret(), sid, token[0..i].clone(), NOW + 10)
+        i = i + 1
+    }
+    assert !verify_csrf(secret(), sid, "${token}.x", NOW + 10)
+    assert !verify_csrf(secret(), b64url_encode(ent(55)), token, NOW + 10)
+    assert !verify_double_submit(token, flip_char(token, 10))
+    assert !verify_double_submit(token, token[0..42].clone())
+}
+
+test "negative cbor malformed and truncated refused" {
+    let att = wa_hex(WA_ATT_NONE)
+    let i: u64 = 0
+    loop {
+        if i >= att.len() { break }
+        let prefix = Vec.new<u8>()
+        let j: u64 = 0
+        loop {
+            if j >= i { break }
+            prefix.push(att[j])
+            j = j + 1
+        }
+        assert cbor_decode(prefix) is .Err(_)
+        assert verify_webauthn_registration(wa_ceremony(),
+            bytes_of(WA_CLIENT_CREATE), prefix, NOW + 10, ["none"]) is .Err(_)
+        i = i + 1
+    }
+    // Indefinite lengths, reserved additional info, tags, floats,
+    // simple values, non-minimal encodings, duplicate keys,
+    // trailing bytes, invalid UTF-8 text, oversized heads.
+    assert cbor_decode(wa_hex("9f01ff")) is .Err(_)
+    assert cbor_decode(wa_hex("bf616101ff")) is .Err(_)
+    assert cbor_decode(wa_hex("5f42010243030405ff")) is .Err(_)
+    assert cbor_decode(wa_hex("7f65737472656164ff")) is .Err(_)
+    assert cbor_decode(wa_hex("1c")) is .Err(_)
+    assert cbor_decode(wa_hex("1d")) is .Err(_)
+    assert cbor_decode(wa_hex("1e")) is .Err(_)
+    assert cbor_decode(wa_hex("3c")) is .Err(_)
+    assert cbor_decode(wa_hex("5c")) is .Err(_)
+    assert cbor_decode(wa_hex("7c")) is .Err(_)
+    assert cbor_decode(wa_hex("9c")) is .Err(_)
+    assert cbor_decode(wa_hex("bc")) is .Err(_)
+    assert cbor_decode(wa_hex("dc")) is .Err(_)
+    assert cbor_decode(wa_hex("fc")) is .Err(_)
+    assert cbor_decode(wa_hex("c000")) is .Err(_)
+    assert cbor_decode(wa_hex("d82000")) is .Err(_)
+    assert cbor_decode(wa_hex("f93c00")) is .Err(_)
+    assert cbor_decode(wa_hex("fa47c35000")) is .Err(_)
+    assert cbor_decode(wa_hex("fb7ff0000000000000")) is .Err(_)
+    assert cbor_decode(wa_hex("f0")) is .Err(_)
+    assert cbor_decode(wa_hex("f8ff")) is .Err(_)
+    assert cbor_decode(wa_hex("1800")) is .Err(_)
+    assert cbor_decode(wa_hex("1817")) is .Err(_)
+    assert cbor_decode(wa_hex("1900ff")) is .Err(_)
+    assert cbor_decode(wa_hex("1a0000ffff")) is .Err(_)
+    assert cbor_decode(wa_hex("a201020103")) is .Err(_)
+    assert cbor_decode(wa_hex("a1616101616102")) is .Err(_)
+    assert cbor_decode(wa_hex("0000")) is .Err(_)
+    assert cbor_decode(wa_hex("62fffe")) is .Err(_)
+    assert cbor_decode(wa_hex("61ff")) is .Err(_)
+    assert cbor_decode(wa_hex("5bffffffffffffffff")) is .Err(_)
+    assert cbor_decode(wa_hex("9bffffffffffffffff")) is .Err(_)
+    assert cbor_decode(wa_hex("bbffffffffffffffff")) is .Err(_)
+    assert cbor_decode(wa_hex("7bffffffffffffffff")) is .Err(_)
+    assert cbor_decode(wa_hex("1bffffffffffffffff")) is .Err(_)
+    assert cbor_decode(wa_hex("3bffffffffffffffff")) is .Err(_)
+    assert cbor_decode(wa_hex("8201")) is .Err(_)
+    assert cbor_decode(wa_hex("a101")) is .Err(_)
+    assert cbor_decode(wa_hex("430102")) is .Err(_)
+    assert cbor_decode(wa_hex("634945")) is .Err(_)
+    assert cbor_decode(wa_hex("830102")) is .Err(_)
+    // f4/f5/f6 (false/true/null) are the supported simple values.
+    assert cbor_decode(wa_hex("f4")) is .Ok(v) && v.kind == "bool" && !v.bool_value
+    // Nesting past the depth bound.
+    let deep = Vec.new<u8>()
+    i = 0
+    loop {
+        if i >= 64 { break }
+        deep.push(129)
+        i = i + 1
+    }
+    deep.push(0)
+    assert cbor_decode(deep) is .Err(_)
+    assert parse_cose_key(wa_hex("a4010103272006215820d75a")) is .Err(_)
+    assert parse_cose_key(Vec.new<u8>()) is .Err(_)
+}
+
+test "negative webauthn truncated assertion refused" {
+    let auth = wa_hex(WA_AUTH_ASSERT)
+    let sig = wa_hex(WA_SIG_ASSERT)
+    let client = bytes_of(WA_CLIENT_GET)
+    let i: u64 = 0
+    loop {
+        if i >= auth.len() { break }
+        let prefix = Vec.new<u8>()
+        let j: u64 = 0
+        loop {
+            if j >= i { break }
+            prefix.push(auth[j])
+            j = j + 1
+        }
+        assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+            wa_cred_id(), client, prefix, sig, bytes_of("user-42"), NOW + 10) is .Err(_)
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= sig.len() { break }
+        let prefix = Vec.new<u8>()
+        let j: u64 = 0
+        loop {
+            if j >= i { break }
+            prefix.push(sig[j])
+            j = j + 1
+        }
+        assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+            wa_cred_id(), client, auth, prefix, bytes_of("user-42"), NOW + 10) is .Err(_)
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= client.len() { break }
+        let prefix = Vec.new<u8>()
+        let j: u64 = 0
+        loop {
+            if j >= i { break }
+            prefix.push(client[j])
+            j = j + 1
+        }
+        assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+            wa_cred_id(), prefix, auth, sig, bytes_of("user-42"), NOW + 10) is .Err(_)
+        i = i + 1
+    }
+    // Flipping any signature or authenticator-data byte refuses.
+    i = 0
+    loop {
+        if i >= sig.len() { break }
+        let mutated = sig.clone()
+        mutated[i] = mutated[i] ^ 1
+        assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+            wa_cred_id(), client, auth, mutated, bytes_of("user-42"), NOW + 10) is .Err(_)
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= auth.len() { break }
+        let mutated = auth.clone()
+        mutated[i] = mutated[i] ^ 1
+        assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+            wa_cred_id(), client, mutated, sig, bytes_of("user-42"), NOW + 10) is .Err(_)
+        i = i + 1
+    }
+}
+
+test "primitives header value and log field rules" {
+    assert hex_encode(sha256_digest(bytes_of("abc"))) == "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+    let key = Vec.filled<u8>(20, 11)
+    assert hex_encode(hmac_sha256_digest(key, bytes_of("Hi There"))) == "B0344C61D8DB38535CA8AFCEAF0BF12B881DC200C9833DA726E9376C2E32CFF7"
+    assert valid_header_value("default-src 'none'; script-src 'self'")
+    assert valid_header_value("")
+    assert !valid_header_value("a\r\nSet-Cookie: x")
+    assert !valid_header_value("a\nb")
+    assert !valid_header_value("a\rb")
+    assert !valid_header_value("a\tb")
+    assert !valid_header_value(" leading")
+    assert !valid_header_value("trailing ")
+    assert !valid_header_value("caf\u{e9}")
+    let escaped = sanitize_log_field("a\r\nb\tc\\d\u{1b}[31m\u{7f}")
+    assert escaped == "a\\r\\nb\\tc\\\\d\\x1B[31m\\x7F"
+    assert !escaped.contains("\r") && !escaped.contains("\n")
+    assert sanitize_log_field("plain user:42") == "plain user:42"
+    // Cookie header injection through path/domain is refused.
+    let opts = CookieOptions.session_default()
+    opts.path = "/\r\nSet-Cookie: x"
+    assert cookie_header("session", "v1.abc.def", 3600, opts) is .Err(_)
+    let opts2 = CookieOptions.session_default()
+    opts2.domain = "example.com\r\nX-Evil: 1"
+    assert cookie_header("session", "v1.abc.def", 3600, opts2) is .Err(_)
+    assert cookie_value("a=1\r\nb=2", "a") is .Err(_)
+}
+
+// ---------- P0 closure (Rumi review) ----------
+
+test "begin auth rejects overlapping entropy" {
+    // Same entropy for state and verifier would publish the PKCE
+    // verifier in the authorization URL; likewise nonce/verifier
+    // and any prefix relationship.
+    assert begin_auth(client(), ent(1), ent(41), ent(1), NOW, 600) is .Err(_)
+    assert begin_auth(client(), ent(1), ent(41), ent(41), NOW, 600) is .Err(_)
+    assert begin_auth(client(), ent(1), ent(1), ent(81), NOW, 600) is .Err(_)
+    let longer = ent(1)
+    longer.push(200)
+    assert begin_auth(client(), ent(1), ent(41), longer, NOW, 600) is .Err(_)
+    assert begin_auth(client(), ent(1), ent(41), ent(81), NOW, 600) is .Ok(_)
+}
+
+test "session entropy boundary roundtrip" {
+    for n in [32u64, 48, 64] {
+        let entropy = Vec.new<u8>()
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            entropy.push((i + 7).to_u8())
+            i = i + 1
+        }
+        let r = create_session(secret(), "__Host-session", "user-1", "", entropy, NOW, 3600)
+        assert r is .Ok(_)
+        let value = match r { .Ok(v) => v, .Err(_) => "" }
+        assert verify_session(secret(), "__Host-session", value, NOW + 10) is .Ok(_)
+    }
+    let too_long = Vec.new<u8>()
+    let j: u64 = 0
+    loop {
+        if j >= 65 { break }
+        too_long.push((j + 7).to_u8())
+        j = j + 1
+    }
+    assert create_session(secret(), "__Host-session", "user-1", "", too_long, NOW, 3600) is .Err(_)
 }

@@ -1,0 +1,160 @@
+namespace bloodstack_auth
+
+// Deterministic parser fuzz harness plus consolidated fail-closed
+// negative tests. Fixed seed corpus, fixed-seed LCG, bounded
+// iterations: every input must return a Result; a crash fails.
+// Negative cases assert Err specifically, never a partial success.
+
+fn trust_next(state: u64) -> u64 {
+    (state * 1103515245 + 12345) % 2147483648
+}
+
+fn trust_mutate_bytes(seed: Vec<u8>, state: u64) -> Vec<u8> {
+    let out = seed.clone()
+    if out.is_empty() { return out }
+    let s = trust_next(state)
+    let pos = s % out.len()
+    out[pos] = out[pos] ^ (1 + (s / 7 % 255)).to_u8()
+    out
+}
+
+test "fuzz cbor and webauthn parsers deterministic corpus" {
+    let seeds = [
+        wa_hex(WA_ATT_NONE),
+        wa_hex(WA_ATT_PACKED),
+        wa_hex(WA_COSE_EDDSA),
+        wa_hex(WA_AUTH_ASSERT),
+        bytes_of(WA_CLIENT_GET),
+    ]
+    let state: u64 = 987654321
+    let iter: u64 = 0
+    loop {
+        if iter >= 1500 { break }
+        state = trust_next(state)
+        let mutated = trust_mutate_bytes(seeds[state % seeds.len()], state)
+        let a = cbor_decode(mutated)
+        assert a is .Ok(_) || a is .Err(_)
+        let b = parse_cose_key(mutated)
+        assert b is .Ok(_) || b is .Err(_)
+        let c = parse_authenticator_data(mutated)
+        assert c is .Ok(_) || c is .Err(_)
+        let d = parse_client_data(mutated)
+        assert d is .Ok(_) || d is .Err(_)
+        iter = iter + 1
+    }
+    // Deeply nested CBOR is refused, not recursed into a crash.
+    let deep = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 512 { break }
+        deep.push(0x81)
+        i = i + 1
+    }
+    deep.push(0)
+    assert cbor_decode(deep) is .Err(_)
+}
+
+test "fuzz jwt and xml parsers deterministic corpus" {
+    let token = signed(payload(NOW + 3600, NOW - 10))
+    assert verify_id_token_hs256(token, secret(), ISSUER, "cid", NONCE, NOW, 60) is .Ok(_)
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_."
+    let state: u64 = 123456789
+    let iter: u64 = 0
+    loop {
+        if iter >= 800 { break }
+        state = trust_next(state)
+        // Mutate one character anywhere in the token: verification
+        // must fail closed unless the mutation is a no-op rewrite.
+        let pos = state % token.len()
+        state = trust_next(state)
+        let ch = alphabet[state % alphabet.len()..state % alphabet.len() + 1]
+        if token[pos..pos + 1] != ch {
+            let mutated = "${token[0..pos]}${ch}${token[pos + 1..token.len()]}"
+            assert verify_id_token_hs256(mutated, secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+        }
+        // XML mutations return a Result either way.
+        let xml = saml_good_xml()
+        state = trust_next(state)
+        let xpos = state % xml.len()
+        let xmut = "${xml[0..xpos]}<${xml[xpos + 1..xml.len()]}"
+        let xr = xml_parse_document(xmut)
+        assert xr is .Ok(_) || xr is .Err(_)
+        iter = iter + 1
+    }
+    assert verify_id_token_hs256("", secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    assert verify_id_token_hs256("a.b", secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    assert verify_id_token_hs256("a.b.c.d", secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+}
+
+test "negative webauthn assertion fails closed" {
+    // Baseline valid assertion.
+    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Ok(_)
+    // Tampered signature.
+    let bad_sig = wa_hex(WA_SIG_ASSERT)
+    bad_sig[0] = bad_sig[0] ^ 1
+    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        bad_sig, bytes_of("user-42"), NOW + 10) is .Err(_)
+    // Tampered authenticator data: RP id hash byte flipped (wrong RP).
+    let bad_rp = wa_hex(WA_AUTH_ASSERT)
+    bad_rp[0] = bad_rp[0] ^ 1
+    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), bad_rp,
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
+    // Wrong origin in client data.
+    let wrong_origin = "{\"type\":\"webauthn.get\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"origin\":\"https://evil.example.com\",\"crossOrigin\":false}"
+    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        wa_cred_id(), bytes_of(wrong_origin), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
+    // Expired ceremony.
+    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 301) is .Err(_)
+    // Replay: stored counter already at the presented counter, and
+    // a stored counter ahead of the presented one.
+    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(7),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
+    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(99),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
+}
+
+test "negative oidc id token fails closed" {
+    let good = signed(payload(NOW + 3600, NOW - 10))
+    assert verify_id_token_hs256(good, secret(), ISSUER, "cid", NONCE, NOW, 60) is .Ok(_)
+    // Wrong issuer, wrong audience, wrong nonce.
+    assert verify_id_token_hs256(good, secret(), "https://evil.example.com", "cid", NONCE, NOW, 60) is .Err(_)
+    assert verify_id_token_hs256(good, secret(), ISSUER, "other-client", NONCE, NOW, 60) is .Err(_)
+    assert verify_id_token_hs256(good, secret(), ISSUER, "cid", "nonce-value-0000000000000000000000000000", NOW, 60) is .Err(_)
+    // Expired token and token used before issuance.
+    let expired = signed(payload(NOW - 3600, NOW - 7200))
+    assert verify_id_token_hs256(expired, secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    let future = signed(payload(NOW + 7200, NOW + 3600))
+    assert verify_id_token_hs256(future, secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    // Tampered payload segment (signature no longer matches).
+    let parts = good.split(".")
+    let tampered = "${parts[0]}.${b64url_encode(bytes_of(payload(NOW + 99999, NOW - 10)))}.${parts[2]}"
+    assert verify_id_token_hs256(tampered, secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+}
+
+test "negative saml response fails closed" {
+    let key = saml_idp_key_rsa(wa_hex(RSA_N_HEX), wa_hex("010001"))
+    assert verify_saml_response_signed(SAML_DOC_ASSERT_RSA, saml_sp(), saml_idp(), key, saml_pending(), NOW + 60, 60) is .Ok(_)
+    // Unsigned document through the signed verifier.
+    assert verify_saml_response_signed(saml_good_xml(), saml_sp(), saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(_)
+    // Wrong audience: this SP is not the audience the assertion names.
+    let other_sp = SamlSpConfig {
+        entity_id: "https://other.example.com/saml",
+        acs_url: "https://app.example.com/saml/acs",
+        name_id_format: "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+    }
+    assert verify_saml_response_signed(SAML_DOC_ASSERT_RSA, other_sp, saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(_)
+    // Expired: evaluated long after the assertion conditions end.
+    assert verify_saml_response_signed(SAML_DOC_ASSERT_RSA, saml_sp(), saml_idp(), key, saml_pending(), NOW + 86400, 60) is .Err(_)
+    // Tampered assertion content breaks the digest.
+    let tampered = SAML_DOC_ASSERT_RSA.replace("user@example.com</saml:NameID>", "admin@example.com</saml:NameID>")
+    assert verify_saml_response_signed(tampered, saml_sp(), saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(_)
+}

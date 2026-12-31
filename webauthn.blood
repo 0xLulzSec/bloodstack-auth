@@ -69,10 +69,6 @@ priv fn bytes_concat(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
     out
 }
 
-priv fn sha256_vec(bs: Vec<u8>) -> Vec<u8> {
-    vec_of_32(std.crypto.sha256(bs))
-}
-
 // ---------- CBOR (RFC 8949) strict decoder ----------
 // Definite lengths only, minimal-length integer and length
 // encodings, no tags, no floats, no duplicate map keys, bounded
@@ -588,7 +584,7 @@ pub fn webauthn_ceremony(challenge: Vec<u8>, rp_id: str, origins: Vec<str>, now:
 }
 
 pub fn new_webauthn_challenge() -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
-    std.sys.Random.bytes(32)?
+    secure_random_bytes(32)?
 }
 
 priv fn ceremony_live_error(ceremony: WebAuthnCeremony, now: i64) -> str {
@@ -877,7 +873,7 @@ pub fn parse_authenticator_data(data: Vec<u8>) -> Result<AuthenticatorData, str>
 }
 
 priv fn check_auth_data_common(ceremony: WebAuthnCeremony, auth: AuthenticatorData) -> str {
-    let expected_hash = sha256_vec(bytes_of(ceremony.rp_id))
+    let expected_hash = sha256_digest(bytes_of(ceremony.rp_id))
     if !constant_time_eq(auth.rp_id_hash, expected_hash) {
         return "authenticator data rp id hash does not match"
     }
@@ -1079,7 +1075,7 @@ pub fn verify_webauthn_registration(ceremony: WebAuthnCeremony, client_data_json
             || sig_value.bytes_value.len() > 1024 {
             return .Err("packed attStmt sig has the wrong shape")
         }
-        let signed = bytes_concat(auth.raw, sha256_vec(client_data_json))
+        let signed = bytes_concat(auth.raw, sha256_digest(client_data_json))
         if !cose_verify(auth.cose_key, signed, sig_value.bytes_value) {
             return .Err("packed attestation signature does not verify")
         }
@@ -1171,7 +1167,7 @@ pub fn verify_webauthn_authentication(ceremony: WebAuthnCeremony, stored: Stored
     if signature.is_empty() || signature.len() > 1024 {
         return .Err("assertion signature has the wrong shape")
     }
-    let signed = bytes_concat(auth.raw, sha256_vec(client_data_json))
+    let signed = bytes_concat(auth.raw, sha256_digest(client_data_json))
     if !cose_verify(key, signed, signature) {
         return .Err("assertion signature does not verify")
     }

@@ -5,7 +5,7 @@ a placeholder provider at `issuer.example.com`. Run it from the
 package root:
 
 ```sh
-blood run
+cd examples && blood run
 ```
 
 It prints the authorization redirect URL (with fresh 256-bit state

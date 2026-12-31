@@ -13,7 +13,8 @@ namespace bloodstack_auth
 //   alg, including none, fail closed. RSA and ECDSA verification
 //   is pure Blood in crypto.blood, since std.crypto offers neither.
 // - Signatures and MACs are checked before claims are trusted, and
-//   every secret comparison goes through std.crypto.ct_eq.
+//   every secret comparison goes through primitives.blood
+//   (the one SHA-256/HMAC/constant-time/random implementation).
 // - Endpoints and redirect URIs must be https, except loopback http
 //   for local development. Fragments and userinfo are refused.
 // - This package performs no network I/O. The caller sends the
@@ -35,12 +36,6 @@ priv fn str_of_bytes(bs: Vec<u8>) -> Result<str, str> {
         .Ok(v) => .Ok(v),
         .Err(_) => .Err("invalid utf-8"),
     }
-}
-
-priv fn vec_of_32(a: [u8; 32]) -> Vec<u8> {
-    let out = Vec.new<u8>()
-    for b in a { out.push(b) }
-    out
 }
 
 const B64URL: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -164,16 +159,6 @@ pub fn percent_decode(s: str, plus_as_space: bool) -> Result<str, str> {
         }
     }
     str_of_bytes(out)
-}
-
-// Constant-time equality. Length itself is not hidden; content
-// comparison does not short-circuit.
-pub fn constant_time_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
-    std.crypto.ct_eq(a, b)
-}
-
-pub fn constant_time_eq_str(a: str, b: str) -> bool {
-    std.crypto.ct_eq(bytes_of(a), bytes_of(b))
 }
 
 pub fn json_escape(s: str) -> str {
@@ -536,7 +521,7 @@ pub fn verifier_is_valid(verifier: str) -> bool {
 
 pub fn pkce_challenge_s256(verifier: str) -> Result<str, str> {
     if !verifier_is_valid(verifier) { return .Err("code verifier is malformed") }
-    .Ok(b64url_encode(vec_of_32(std.crypto.sha256(bytes_of(verifier)))))
+    .Ok(b64url_encode(sha256_digest(bytes_of(verifier))))
 }
 
 pub fn pkce_verify_s256(verifier: str, challenge: str) -> bool {
@@ -556,6 +541,17 @@ pub struct PendingAuth {
     pub expires_at: i64
 }
 
+priv fn entropy_overlaps(a: Vec<u8>, b: Vec<u8>) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
 // Builds the authorization URL and the pending request the caller
 // must store server-side (bound to the browser session), use once,
 // and discard after the callback or after expires_at. The verifier
@@ -572,6 +568,15 @@ pub fn begin_auth(c: Client, state_entropy: Vec<u8>, nonce_entropy: Vec<u8>, ver
     if !e.is_empty() { return .Err("state ${e}") }
     e = entropy_error(nonce_entropy, 32)
     if !e.is_empty() { return .Err("nonce ${e}") }
+    // State and nonce are published (authorization URL, ID token);
+    // the PKCE verifier must stay secret. Reusing the same entropy
+    // -- or one input that is a prefix of another -- would publish
+    // the verifier, so overlapping inputs are refused outright.
+    if entropy_overlaps(state_entropy, verifier_entropy)
+        || entropy_overlaps(nonce_entropy, verifier_entropy)
+        || entropy_overlaps(state_entropy, nonce_entropy) {
+        return .Err("entropy inputs must be independent")
+    }
     let verifier_r = code_verifier_from_entropy(verifier_entropy)
     let verifier = match verifier_r {
         .Ok(v) => v,
@@ -626,9 +631,9 @@ pub fn begin_auth(c: Client, state_entropy: Vec<u8>, nonce_entropy: Vec<u8>, ver
 }
 
 pub fn begin_auth_random(c: Client, now: i64, ttl_seconds: i64) -> Result<PendingAuth, str> needs { std.sys.Random } fails { std.os.Errno } {
-    let state_entropy = std.sys.Random.bytes(32)?
-    let nonce_entropy = std.sys.Random.bytes(32)?
-    let verifier_entropy = std.sys.Random.bytes(32)?
+    let state_entropy = secure_random_bytes(32)?
+    let nonce_entropy = secure_random_bytes(32)?
+    let verifier_entropy = secure_random_bytes(32)?
     begin_auth(c, state_entropy, nonce_entropy, verifier_entropy, now, ttl_seconds)
 }
 
@@ -1341,7 +1346,7 @@ priv fn verify_context_error(issuer: str, audience: str, nonce: str, require_non
 
 priv fn hs256_signature_ok(parts: JwtParts, secret: Vec<u8>) -> bool {
     if parts.signature.len() != 32 { return false }
-    let mac = vec_of_32(std.crypto.hmac_sha256(secret, bytes_of(parts.signing_input)))
+    let mac = hmac_sha256_digest(secret, bytes_of(parts.signing_input))
     constant_time_eq(mac, parts.signature)
 }
 
@@ -1496,7 +1501,7 @@ pub fn sign_jwt_hs256(payload_json: str, secret: Vec<u8>, kid: str) -> Result<st
     }
     header.push("}")
     let input = "${b64url_encode(bytes_of(header))}.${b64url_encode(bytes_of(payload_json))}"
-    let mac = vec_of_32(std.crypto.hmac_sha256(secret, bytes_of(input)))
+    let mac = hmac_sha256_digest(secret, bytes_of(input))
     .Ok("${input}.${b64url_encode(mac)}")
 }
 
@@ -1731,7 +1736,34 @@ pub fn verify_id_token_jwks(token: str, keys: Vec<Jwk>, issuer: str, audience: s
     claims_from_payload(parts.payload_json, issuer, audience, nonce, true, true, now, leeway_seconds, 86400)
 }
 
-// ---------- signed session cookies ----------
+// ---------- canonical session + CSRF primitives (v1) ----------
+//
+// One wire format, shared byte for byte across the stack and pinned
+// by golden vectors in the test suite: a value minted by any
+// conforming implementation verifies in every other. The spec:
+//
+// Session value: v1.<base64url payload>.<base64url MAC>, where the
+// payload is six newline-separated fields
+//   1 / issued-at / expires-at / session-id /
+//   base64url(subject) / base64url(data)
+// and MAC = HMAC-SHA256(key, "bloodstack/session/v1\n" +
+// cookie-name + "\n" + payload-base64url). Binding the cookie name
+// stops a value minted for one cookie being replayed as another.
+// The payload is readable by the client; keep secrets out of data.
+//
+// CSRF token: v1.<expires-at>.<base64url random>.<base64url MAC>,
+// MAC = HMAC-SHA256(key, "bloodstack/csrf/v1\n" + session-id +
+// "\n" + expires-at + "\n" + random-base64url). Binding the session
+// id means rotating the session on sign-in invalidates every token
+// minted before it. Send the token in a form field or a custom
+// header, never in a URL.
+//
+// Keys are 32..512 bytes, entropy 32..64 bytes of operating-system
+// randomness, session TTL 60..2592000 seconds, CSRF TTL 60..86400
+// seconds. Base64url is strict (no padding, canonical trailing
+// bits), MACs are compared in constant time before any payload
+// field is trusted, and every parse failure fails closed. Rotate
+// the session id on sign-in and on privilege change.
 
 pub struct Session {
     pub subject: str
@@ -1742,16 +1774,10 @@ pub struct Session {
 }
 
 priv fn session_mac(key: Vec<u8>, cookie_name: str, payload_b64: str) -> Vec<u8> {
-    let input = "bloodstack-auth/session/v1\n${cookie_name}\n${payload_b64}"
-    vec_of_32(std.crypto.hmac_sha256(key, bytes_of(input)))
+    let input = "bloodstack/session/v1\n${cookie_name}\n${payload_b64}"
+    hmac_sha256_digest(key, bytes_of(input))
 }
 
-// Creates a signed session cookie value:
-// v1.<base64url payload>.<base64url HMAC-SHA256>. The MAC covers a
-// domain label and the cookie name, so a value minted for one
-// cookie cannot be replayed as another. The payload is readable by
-// the client; keep secrets out of data. Rotate the session id on
-// sign-in and on privilege change by creating a fresh value.
 pub fn create_session(key: Vec<u8>, cookie_name: str, subject: str, data: str, entropy: Vec<u8>, now: i64, ttl_seconds: i64) -> Result<str, str> {
     let e = key_error(key)
     if !e.is_empty() { return .Err(e) }
@@ -1763,6 +1789,7 @@ pub fn create_session(key: Vec<u8>, cookie_name: str, subject: str, data: str, e
     if !e.is_empty() { return .Err(e) }
     e = entropy_error(entropy, 32)
     if !e.is_empty() { return .Err(e) }
+    if entropy.len() > 64 { return .Err("entropy is too long") }
     if subject.is_empty() || subject.len() > 255 || has_control(subject) {
         return .Err("session subject is malformed")
     }
@@ -1770,14 +1797,14 @@ pub fn create_session(key: Vec<u8>, cookie_name: str, subject: str, data: str, e
         return .Err("session data is malformed")
     }
     let session_id = b64url_encode(entropy)
-    let payload = "{\"sub\":\"${json_escape(subject)}\",\"sid\":\"${session_id}\",\"iat\":${now},\"exp\":${now + ttl_seconds},\"data\":\"${json_escape(data)}\"}"
+    let payload = "1\n${now}\n${now + ttl_seconds}\n${session_id}\n${b64url_encode(bytes_of(subject))}\n${b64url_encode(bytes_of(data))}"
     let payload_b64 = b64url_encode(bytes_of(payload))
     let mac = session_mac(key, cookie_name, payload_b64)
     .Ok("v1.${payload_b64}.${b64url_encode(mac)}")
 }
 
 pub fn create_session_random(key: Vec<u8>, cookie_name: str, subject: str, data: str, now: i64, ttl_seconds: i64) -> Result<str, str> needs { std.sys.Random } fails { std.os.Errno } {
-    let entropy = std.sys.Random.bytes(32)?
+    let entropy = secure_random_bytes(32)?
     create_session(key, cookie_name, subject, data, entropy, now, ttl_seconds)
 }
 
@@ -1815,39 +1842,45 @@ priv fn verify_session_with_key(key: Vec<u8>, cookie_name: str, value: str, now:
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    e = json_object_error(payload, 4096)
-    if !e.is_empty() { return .Err("session payload: ${e}") }
-    let keys = json_keys(payload)
-    let sub_r = req_str(payload, keys, "sub")
-    let subject = match sub_r {
+    let fields = payload.split("\n")
+    if fields.len() != 6 || fields[0] != "1" {
+        return .Err("session payload is malformed")
+    }
+    let issued_at = std.num.parse_i64(fields[1]) ?? 0
+    let expires_at = std.num.parse_i64(fields[2]) ?? 0
+    if "${issued_at}" != fields[1] || "${expires_at}" != fields[2] {
+        return .Err("session times are malformed")
+    }
+    let session_id = fields[3].clone()
+    if !token_charset_ok(session_id, 43, 86) {
+        return .Err("session id is malformed")
+    }
+    let subject_r = b64url_decode(fields[4])
+    let subject_bytes = match subject_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    let sid_r = req_str(payload, keys, "sid")
-    let session_id = match sid_r {
+    let subject_s_r = str_of_bytes(subject_bytes)
+    let subject = match subject_s_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    let data_r = opt_str(payload, keys, "data")
-    let data = match data_r {
-        .Ok(v) => v,
-        .Err(m) => return .Err(m),
-    }
-    let iat_r = json_i64_field(payload, keys, "iat", true)
-    let issued_at = match iat_r {
-        .Ok(v) => v ?? 0,
-        .Err(m) => return .Err(m),
-    }
-    let exp_r = json_i64_field(payload, keys, "exp", true)
-    let expires_at = match exp_r {
-        .Ok(v) => v ?? 0,
-        .Err(m) => return .Err(m),
+    let data = if fields[5].is_empty() {
+        ""
+    } else {
+        let data_r = b64url_decode(fields[5])
+        let data_bytes = match data_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let data_s_r = str_of_bytes(data_bytes)
+        match data_s_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
     }
     if subject.is_empty() || subject.len() > 255 || has_control(subject) {
         return .Err("session subject is malformed")
-    }
-    if !token_charset_ok(session_id, 32, 64) {
-        return .Err("session id is malformed")
     }
     if data.len() > 2048 || has_control(data) {
         return .Err("session data is malformed")
@@ -1890,6 +1923,85 @@ pub fn verify_session_keys(keys: Vec<Vec<u8>>, cookie_name: str, value: str, now
         .Some(session) => .Ok(session),
         .None => .Err(last_error),
     }
+}
+
+// Rotation with re-issue: verify against the key list (newest
+// first), then mint a fresh value under the newest key with a new
+// session id, preserving subject and data. Use on sign-in, on
+// privilege change, and to retire a previous key.
+pub fn rotate_session(keys: Vec<Vec<u8>>, cookie_name: str, value: str, entropy: Vec<u8>, now: i64, ttl_seconds: i64) -> Result<str, str> {
+    let verified_r = verify_session_keys(keys, cookie_name, value, now)
+    let verified = match verified_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    create_session(keys[0], cookie_name, verified.subject, verified.data, entropy, now, ttl_seconds)
+}
+
+priv fn csrf_mac(key: Vec<u8>, session_id: str, expires_at: i64, random_b64: str) -> Vec<u8> {
+    let input = "bloodstack/csrf/v1\n${session_id}\n${expires_at}\n${random_b64}"
+    hmac_sha256_digest(key, bytes_of(input))
+}
+
+pub fn csrf_token(key: Vec<u8>, session_id: str, entropy: Vec<u8>, now: i64, ttl_seconds: i64) -> Result<str, str> {
+    let e = key_error(key)
+    if !e.is_empty() { return .Err(e) }
+    e = now_error(now)
+    if !e.is_empty() { return .Err(e) }
+    e = ttl_error(ttl_seconds, 60, 86400)
+    if !e.is_empty() { return .Err(e) }
+    e = entropy_error(entropy, 32)
+    if !e.is_empty() { return .Err(e) }
+    if entropy.len() > 64 { return .Err("entropy is too long") }
+    if !token_charset_ok(session_id, 16, 128) {
+        return .Err("session id is malformed")
+    }
+    let expires_at = now + ttl_seconds
+    let random_b64 = b64url_encode(entropy)
+    let mac = csrf_mac(key, session_id, expires_at, random_b64)
+    .Ok("v1.${expires_at}.${random_b64}.${b64url_encode(mac)}")
+}
+
+pub fn csrf_token_random(key: Vec<u8>, session_id: str, now: i64, ttl_seconds: i64) -> Result<str, str> needs { std.sys.Random } fails { std.os.Errno } {
+    let entropy = secure_random_bytes(32)?
+    csrf_token(key, session_id, entropy, now, ttl_seconds)
+}
+
+// Returns a plain bool so callers cannot build an error oracle.
+pub fn verify_csrf(key: Vec<u8>, session_id: str, token: str, now: i64) -> bool {
+    if !key_error(key).is_empty() { return false }
+    if !now_error(now).is_empty() { return false }
+    if !token_charset_ok(session_id, 16, 128) { return false }
+    if token.is_empty() || token.len() > 256 || has_space_or_control(token) { return false }
+    let parts = token.split(".")
+    if parts.len() != 4 || parts[0] != "v1" { return false }
+    let expires_at = std.num.parse_i64(parts[1]) ?? 0
+    if expires_at <= 0 || "${expires_at}" != parts[1] { return false }
+    if now >= expires_at { return false }
+    if expires_at - now > 86400 { return false }
+    let random_r = b64url_decode(parts[2])
+    let random_bytes = match random_r {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if random_bytes.len() < 32 || random_bytes.len() > 64 { return false }
+    let mac_r = b64url_decode(parts[3])
+    let mac = match mac_r {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if mac.len() != 32 { return false }
+    let expected = csrf_mac(key, session_id, expires_at, parts[2])
+    constant_time_eq(expected, mac)
+}
+
+// Double-submit check for APIs: the same random token arrives in a
+// cookie (Secure, SameSite=Lax or Strict, readable by script) and
+// in a custom header. Both sides need at least 43 token characters.
+pub fn verify_double_submit(cookie_token: str, header_token: str) -> bool {
+    if !token_charset_ok(cookie_token, 43, 256) { return false }
+    if !token_charset_ok(header_token, 43, 256) { return false }
+    constant_time_eq_str(cookie_token, header_token)
 }
 
 // ---------- cookie headers ----------
@@ -1951,10 +2063,12 @@ priv fn cookie_options_error(name: str, options: CookieOptions) -> str {
     }
     if options.path.is_empty() || options.path.len() > 256
         || !options.path.starts_with("/") || has_space_or_control(options.path)
+        || !valid_header_value(options.path)
         || options.path.contains(";") {
         return "cookie path is malformed"
     }
     if options.domain.len() > 253 || has_space_or_control(options.domain)
+        || !valid_header_value(options.domain)
         || options.domain.contains(";") || options.domain.starts_with(".") {
         return "cookie domain is malformed"
     }
@@ -2012,7 +2126,7 @@ pub fn clear_session_cookie_header(name: str) -> Result<str, str> {
 pub fn cookie_value(header: str, name: str) -> Result<Option<str>, str> {
     let e = cookie_name_error(name)
     if !e.is_empty() { return .Err(e) }
-    if header.len() > 8192 || has_control(header) {
+    if header.len() > 8192 || has_control(header) || !valid_header_value(header.trim()) {
         return .Err("cookie header is malformed")
     }
     let found: Option<str> = .None
@@ -2035,78 +2149,6 @@ pub fn cookie_value(header: str, name: str) -> Result<Option<str>, str> {
         }
     }
     .Ok(found)
-}
-
-// ---------- CSRF ----------
-
-priv fn csrf_mac(key: Vec<u8>, session_id: str, expires_at: i64, random_b64: str) -> Vec<u8> {
-    let input = "bloodstack-auth/csrf/v1\n${session_id}\n${expires_at}\n${random_b64}"
-    vec_of_32(std.crypto.hmac_sha256(key, bytes_of(input)))
-}
-
-// Synchronizer token bound to the session id, with its own expiry:
-// v1.<expires>.<random>.<HMAC>. Because the session id is inside
-// the MAC, rotating the session on sign-in invalidates every token
-// minted before it. Send the token in a form field or a custom
-// header, never in a URL.
-pub fn csrf_token(key: Vec<u8>, session_id: str, entropy: Vec<u8>, now: i64, ttl_seconds: i64) -> Result<str, str> {
-    let e = key_error(key)
-    if !e.is_empty() { return .Err(e) }
-    e = now_error(now)
-    if !e.is_empty() { return .Err(e) }
-    e = ttl_error(ttl_seconds, 60, 86400)
-    if !e.is_empty() { return .Err(e) }
-    e = entropy_error(entropy, 32)
-    if !e.is_empty() { return .Err(e) }
-    if !token_charset_ok(session_id, 16, 128) {
-        return .Err("session id is malformed")
-    }
-    let expires_at = now + ttl_seconds
-    let random_b64 = b64url_encode(entropy)
-    let mac = csrf_mac(key, session_id, expires_at, random_b64)
-    .Ok("v1.${expires_at}.${random_b64}.${b64url_encode(mac)}")
-}
-
-pub fn csrf_token_random(key: Vec<u8>, session_id: str, now: i64, ttl_seconds: i64) -> Result<str, str> needs { std.sys.Random } fails { std.os.Errno } {
-    let entropy = std.sys.Random.bytes(32)?
-    csrf_token(key, session_id, entropy, now, ttl_seconds)
-}
-
-// Returns a plain bool so callers cannot build an error oracle.
-pub fn verify_csrf(key: Vec<u8>, session_id: str, token: str, now: i64) -> bool {
-    if !key_error(key).is_empty() { return false }
-    if !now_error(now).is_empty() { return false }
-    if !token_charset_ok(session_id, 16, 128) { return false }
-    if token.is_empty() || token.len() > 256 || has_space_or_control(token) { return false }
-    let parts = token.split(".")
-    if parts.len() != 4 || parts[0] != "v1" { return false }
-    let expires_at = std.num.parse_i64(parts[1]) ?? 0
-    if expires_at <= 0 || "${expires_at}" != parts[1] { return false }
-    if now >= expires_at { return false }
-    if expires_at - now > 86400 { return false }
-    let random_r = b64url_decode(parts[2])
-    let random_bytes = match random_r {
-        .Ok(v) => v,
-        .Err(_) => return false,
-    }
-    if random_bytes.len() < 32 { return false }
-    let mac_r = b64url_decode(parts[3])
-    let mac = match mac_r {
-        .Ok(v) => v,
-        .Err(_) => return false,
-    }
-    if mac.len() != 32 { return false }
-    let expected = csrf_mac(key, session_id, expires_at, parts[2])
-    constant_time_eq(expected, mac)
-}
-
-// Double-submit check for APIs: the same random token arrives in a
-// cookie (Secure, SameSite=Lax or Strict, readable by script) and
-// in a custom header. Both sides need at least 43 token characters.
-pub fn verify_double_submit(cookie_token: str, header_token: str) -> bool {
-    if !token_charset_ok(cookie_token, 43, 256) { return false }
-    if !token_charset_ok(header_token, 43, 256) { return false }
-    constant_time_eq_str(cookie_token, header_token)
 }
 
 // Exact Origin check for state-changing requests. The allowed
@@ -2143,7 +2185,7 @@ pub fn fetch_site_allowed(value: str) -> bool {
 // capped at 64.
 pub fn random_token(nbytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
     let n = if nbytes < 32 { 32 } else if nbytes > 64 { 64 } else { nbytes }
-    let entropy = std.sys.Random.bytes(n)?
+    let entropy = secure_random_bytes(n)?
     b64url_encode(entropy)
 }
 

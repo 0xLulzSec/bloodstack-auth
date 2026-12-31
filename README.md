@@ -68,7 +68,7 @@ SHA-256, HMAC, and Ed25519 only.
 ## Install
 
 ```bash
-blood pkg add github:0xLulzSec/bloodstack-auth@v0.3.0 --name bloodstack_auth
+blood pkg add github:0xLulzSec/bloodstack-auth@v0.4.0 --name bloodstack_auth
 ```
 
 Grant the `Random` capability on the dependency edge; the package uses it for state, nonce, verifier, session, and CSRF entropy.
@@ -177,10 +177,27 @@ let response = bloodstack_auth.verify_saml_response_post_signed(
 - Base64url decoding is canonical: padding, foreign characters, and
   non-zero trailing bits are rejected, so encodings cannot be
   smuggled past signature checks in a second form.
-- Every secret comparison (state, nonce, MACs, signatures, CSRF
-  tokens, origins) goes through the constant-time comparison in
-  `std.crypto`. CSRF verification returns a plain `bool` so callers
-  cannot build an error oracle.
+- SHA-256, HMAC-SHA256, constant-time comparison, and
+  operating-system randomness have one canonical implementation in
+  `primitives.blood` (the standard library's); no other file in the
+  package implements its own hash, MAC, secret comparison, or
+  random source, or calls those standard-library entry points
+  directly. Every secret comparison (state, nonce, MACs,
+  signatures, CSRF tokens, origins) goes through it. CSRF
+  verification returns a plain `bool` so callers cannot build an
+  error oracle.
+- Header values and log fields have explicit guards:
+  `valid_header_value` refuses CR/LF, other controls, DEL,
+  non-ASCII bytes, and edge spaces (cookie path/domain and the
+  Cookie header are checked with it), and `sanitize_log_field`
+  escapes CR/LF, TAB, backslash, other controls, and DEL so a
+  value cannot forge an extra audit-log line.
+- Negative vectors are part of the suite: every single-character
+  flip and every proper truncation of a JWT, session value, and
+  CSRF token is refused, as are malformed CBOR (indefinite and
+  reserved encodings, tags, floats, non-minimal lengths,
+  duplicate keys, oversized heads, deep nesting) and truncated
+  WebAuthn attestation/assertion inputs.
 - Keys and shared secrets must be at least 32 bytes. Session and CSRF
   MACs are domain-separated and bound to the cookie name and session
   id respectively, so values cannot be replayed across purposes, and
@@ -254,16 +271,82 @@ let response = bloodstack_auth.verify_saml_response_post_signed(
   code, pin exact versions, and test against your provider before
   relying on it for production sign-in.
 
+## Canonical session and CSRF format (v1)
+
+Session and CSRF values use one wire format, shared byte for byte
+across the stack. Golden vectors in the test suite pin it: a value
+minted by any conforming implementation verifies in every other,
+and the deterministic minting functions (`create_session`,
+`csrf_token`) produce identical strings from identical inputs.
+
+- **Session value:** `v1.<base64url payload>.<base64url MAC>`. The
+  payload is six newline-separated fields: `1`, issued-at,
+  expires-at, session id, base64url(subject), base64url(data).
+  `MAC = HMAC-SHA256(key, "bloodstack/session/v1\n" + cookie-name
+  + "\n" + payload-base64url)`, so a value minted for one cookie
+  cannot be replayed as another. The payload is readable by the
+  client; keep secrets out of `data`.
+- **CSRF token:** `v1.<expires-at>.<base64url random>.<base64url
+  MAC>`, with `MAC = HMAC-SHA256(key, "bloodstack/csrf/v1\n" +
+  session-id + "\n" + expires-at + "\n" + random-base64url)`.
+  Rotating the session id on sign-in invalidates earlier tokens.
+  Send the token in a form field or a custom header, never a URL.
+- **Bounds:** keys 32–512 bytes; entropy 32–64 bytes of operating-
+  system randomness; session TTL 60–2,592,000 seconds; CSRF TTL
+  60–86,400 seconds; subject 1–255 bytes, data at most 2,048
+  bytes, neither containing control characters.
+- **Verification:** strict base64url (no padding, canonical
+  trailing bits), MAC compared in constant time before any payload
+  field is trusted, canonical integer fields, issue-time and
+  expiry checks, and plain-`bool` CSRF results so callers cannot
+  build an error oracle. Every parse failure fails closed.
+- **API:** `create_session` / `create_session_random`,
+  `verify_session`, `verify_session_keys` (every key tried, so
+  timing does not reveal which matched), `rotate_session`
+  (verify, then re-issue under the newest key with a fresh session
+  id), `csrf_token` / `csrf_token_random`, `verify_csrf`,
+  `verify_double_submit`, and strict cookie helpers
+  (`cookie_header`, `session_cookie_header`,
+  `clear_session_cookie_header`, `cookie_value`) with `__Host-`
+  prefix rules and duplicate-cookie refusal. Session cookies are
+  always `Secure; HttpOnly; SameSite=Lax; Path=/` by default.
+
 ## Development
 
 ```sh
-blood test    # 53 tests: PKCE vector, flow, JWT incl. RS256/ES256,
+blood test    # 73 tests: PKCE vector, flow, JWT incl. RS256/ES256,
               # JWKS, RSA/ECDSA/SHA-512 vectors, session, CSRF,
-              # CBOR/COSE vectors, WebAuthn ceremonies (EdDSA,
+              # CBOR/COSE vectors, deterministic CBOR/JWT/XML parser
+              # fuzz, fail-closed WebAuthn/OIDC/SAML negatives
+              # (fuzz_tests.blood), WebAuthn ceremonies (EdDSA,
               # ES256, ES384, RS256), signed SAML responses
 blood check
-blood run     # the example in main.blood
+cd examples && blood run     # the example in main.blood
+python3 examples/interop_check.py   # Python stdlib cross-checks
 ```
+
+### Interop checks
+
+`examples/interop_check.py` (Python standard library only) recomputes
+every interop fixture asserted in `tests.blood`, so the two suites
+agreeing means both implementations produce and accept the same
+bytes:
+
+| Area | Fixture | Direction |
+| --- | --- | --- |
+| JWS HS256 | RFC 7515 Appendix A.1 | both recompute the signature |
+| PKCE S256 | RFC 7636 Appendix B, plus a second pair | both derive the challenge |
+| ID token HS256 | Python `hmac`/`hashlib` token, header keys reordered | Python signs, Blood verifies; Blood signing matches Python byte for byte |
+| ID token EdDSA | RFC 8037 JWK, pure-Python Ed25519 in the harness | Python signs, Blood verifies |
+| OIDC discovery | JSON document with extra provider fields | Python writes, Blood parses and pins |
+| WebAuthn | COSE_Key for the RFC 8037 key and a `none` attestation object, CBOR-encoded in Python | Python encodes, Blood decodes and verifies registration |
+
+Limits: these are local fixtures. No live identity provider,
+browser, or authenticator is contacted, and RS256/ES256 have no
+Python cross-check because the standard library has no asymmetric
+crypto; those algorithms stay covered by the Blood-side vectors in
+`tests.blood`. Test against your provider and authenticators before
+relying on this in production.
 
 ## License
 

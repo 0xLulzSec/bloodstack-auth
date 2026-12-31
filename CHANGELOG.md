@@ -3,6 +3,38 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
+## Unreleased
+
+- Unified crypto primitives: SHA-256, HMAC-SHA256, constant-time
+  comparison, and operating-system randomness now have the one
+  canonical implementation in `primitives.blood` (standard
+  library); scattered direct calls and the duplicate wrappers are
+  removed. `valid_header_value` guards cookie path/domain and
+  the Cookie header, `sanitize_log_field` escapes audit-log
+  fields against forging, and negative vectors (every
+  flip/truncation of JWT, session, and CSRF values, malformed
+  CBOR, truncated WebAuthn inputs) are in the test suite.
+
+- `begin_auth` refuses overlapping state/nonce/verifier entropy
+  (equal or prefix), so published state/nonce can never reveal the
+  PKCE verifier. Session entropy boundary (32/48/64) round-trips
+  through `verify_session`; 65 bytes is refused.
+
+- **Breaking: canonical session/CSRF wire format.** Session payloads
+  move from JSON to the canonical v1 field format and both MAC
+  domain labels become `bloodstack/session/v1` /
+  `bloodstack/csrf/v1` (see README), so session values and CSRF
+  tokens minted by earlier versions do not verify; users sign in
+  again and CSRF tokens are re-issued. API signatures are
+  unchanged, `rotate_session` is added, entropy is bounded to
+  32-64 bytes, and golden vectors in the test suite pin the wire
+  format.
+
+- Library shape for registry listing (bloodbank): removed `entry` from the
+  library manifest, declared `caps: []` (smallest true set; see manifest),
+  moved the example program to the `examples/` workspace member, and pinned
+  the toolchain in `workspace.blood`.
+
 ## [Unreleased]
 
 ## [0.3.0] - 2026-12-31
