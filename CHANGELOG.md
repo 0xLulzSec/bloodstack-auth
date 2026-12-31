@@ -3,7 +3,9 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
-## Unreleased
+## [Unreleased]
+
+## [0.5.0] - 2027-01-01
 
 - **Audit hardening.** Ed25519 point validation now refuses all
   small-order encodings (including the four order-8 points; the
@@ -85,6 +87,11 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   options/verification. CBOR boundary vectors (i64 extremes,
   duplicate byte-string keys, truncated heads) are in the suite.
 
+- Tested with Blood 0.0.28.
+
+## [0.4.0] - 2026-12-31
+
+
 - Unified crypto primitives: SHA-256, HMAC-SHA256, constant-time
   comparison, and operating-system randomness now have the one
   canonical implementation in `primitives.blood` (standard
@@ -115,9 +122,9 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
-## [Unreleased]
 
 ## [0.3.0] - 2026-12-31
+
 
 ### Added
 
@@ -131,14 +138,18 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 - `verify_saml_response` without a pinned key still fails closed, now pointing at `verify_saml_response_signed`.
 - The XML parser records element namespace URIs and byte spans (`XmlNode.ns_uri`, `start_pos`, `end_pos`, `ns_prefixes`, `ns_uris`) and refuses undeclared prefixes.
 
+
 ## [0.2.0] - 2026-12-31
+
 
 ### Added
 
 - WebAuthn/passkey relying-party stage: strict CBOR decoding, COSE_Key parsing, registration and authentication option JSON, clientDataJSON and authenticatorData validation, `none` and `packed` self-attestation, and EdDSA assertion verification with signature-counter clone detection. ES256/RSA credentials and other attestation formats fail closed.
 - SAML 2.0 first stage: AuthnRequest generation for the HTTP-POST binding, strict XML parsing, structural response parsing, and profile checks. Response verification always refuses until XML Signature verification lands.
 
+
 ## [0.1.0] - 2026-12-31
+
 
 ### Added
 

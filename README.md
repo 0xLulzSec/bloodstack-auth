@@ -67,7 +67,7 @@ SHA-256, HMAC, and Ed25519 only.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.4.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+No release tag exists yet for this package (local development version 0.5.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
 ```blood
 Dep { name: "bloodstack_auth", source: .Path { path: "../bloodstack-auth" }, caps: [.Random] }
@@ -399,7 +399,9 @@ and the deterministic minting functions (`create_session`,
 ## Development
 
 ```sh
-blood test    # 96 tests: PKCE vector, flow, JWT incl. RS256/ES256,
+blood test    # 96 tests declared in source (91 in tests.blood +
+              # 5 in fuzz_tests.blood): PKCE vector, flow, JWT incl.
+              # RS256/ES256,
               # JWKS, RSA/ECDSA/SHA-512 vectors, session, CSRF,
               # CBOR/COSE vectors, deterministic CBOR/JWT/XML parser
               # fuzz, fail-closed WebAuthn/OIDC/SAML negatives
@@ -435,4 +437,5 @@ relying on this in production.
 
 ## License
 
-MIT. See `LICENSE`.
+MIT (`SPDX-License-Identifier: MIT`; see [LICENSE](LICENSE) and
+[NOTICE](NOTICE)).
