@@ -65,7 +65,7 @@ fn signed(payload_json: str) -> str {
 }
 
 fn discovery_json() -> str {
-    "{\"issuer\":\"${ISSUER}\",\"authorization_endpoint\":\"https://issuer.example.com/authorize\",\"token_endpoint\":\"https://issuer.example.com/token\",\"jwks_uri\":\"https://issuer.example.com/jwks\",\"userinfo_endpoint\":\"https://issuer.example.com/userinfo\",\"code_challenge_methods_supported\":[\"S256\"],\"id_token_signing_alg_values_supported\":[\"HS256\",\"EdDSA\"],\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"token_endpoint_auth_methods_supported\":[\"none\",\"client_secret_basic\"],\"end_session_endpoint\":\"https://issuer.example.com/logout\",\"revocation_endpoint\":\"https://issuer.example.com/revoke\",\"backchannel_logout_supported\":true,\"backchannel_logout_session_supported\":true}"
+    "{\"issuer\":\"${ISSUER}\",\"authorization_endpoint\":\"https://issuer.example.com/authorize\",\"token_endpoint\":\"https://issuer.example.com/token\",\"jwks_uri\":\"https://issuer.example.com/jwks\",\"userinfo_endpoint\":\"https://issuer.example.com/userinfo\",\"code_challenge_methods_supported\":[\"S256\"],\"id_token_signing_alg_values_supported\":[\"HS256\",\"EdDSA\"],\"response_types_supported\":[\"code\"],\"subject_types_supported\":[\"public\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"token_endpoint_auth_methods_supported\":[\"none\",\"client_secret_basic\"],\"end_session_endpoint\":\"https://issuer.example.com/logout\",\"revocation_endpoint\":\"https://issuer.example.com/revoke\",\"backchannel_logout_supported\":true,\"backchannel_logout_session_supported\":true}"
 }
 
 // ---------- encoding ----------
@@ -492,7 +492,7 @@ test "csrf double submit and origin" {
     assert !origin_allowed("", "https://app.example.com")
     assert !origin_allowed("https://app.example.com/path", "https://app.example.com")
     assert fetch_site_allowed("same-origin")
-    assert fetch_site_allowed("same-site")
+    assert !fetch_site_allowed("same-site")
     assert !fetch_site_allowed("cross-site")
 }
 
@@ -1259,7 +1259,7 @@ test "interop pkce second pair" {
 }
 
 test "interop oidc discovery fixture" {
-    let doc = "{\"authorization_endpoint\":\"https://issuer.example.com/authorize\",\"claims_supported\":[\"sub\",\"iss\",\"aud\",\"exp\",\"iat\",\"nonce\",\"email\"],\"code_challenge_methods_supported\":[\"S256\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"id_token_signing_alg_values_supported\":[\"HS256\",\"EdDSA\",\"RS256\"],\"issuer\":\"https://issuer.example.com\",\"jwks_uri\":\"https://issuer.example.com/jwks\",\"response_types_supported\":[\"code\"],\"revocation_endpoint\":\"https://issuer.example.com/revoke\",\"scopes_supported\":[\"openid\",\"profile\",\"email\"],\"token_endpoint\":\"https://issuer.example.com/token\",\"userinfo_endpoint\":\"https://issuer.example.com/userinfo\"}"
+    let doc = "{\"authorization_endpoint\":\"https://issuer.example.com/authorize\",\"claims_supported\":[\"sub\",\"iss\",\"aud\",\"exp\",\"iat\",\"nonce\",\"email\"],\"code_challenge_methods_supported\":[\"S256\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"id_token_signing_alg_values_supported\":[\"HS256\",\"EdDSA\",\"RS256\"],\"issuer\":\"https://issuer.example.com\",\"jwks_uri\":\"https://issuer.example.com/jwks\",\"response_types_supported\":[\"code\"],\"subject_types_supported\":[\"public\"],\"revocation_endpoint\":\"https://issuer.example.com/revoke\",\"scopes_supported\":[\"openid\",\"profile\",\"email\"],\"token_endpoint\":\"https://issuer.example.com/token\",\"userinfo_endpoint\":\"https://issuer.example.com/userinfo\"}"
     let r = parse_discovery(doc, ISSUER)
     assert r is .Ok(v) && v.token_endpoint == "https://issuer.example.com/token"
         && v.id_token_signing_algs.contains("RS256")
@@ -1305,7 +1305,11 @@ fn flip_char(s: str, pos: u64) -> str {
         buf.push_byte(if i == pos { if b == 65 { 66 } else { 65 } } else { b })
         i = i + 1
     }
-    buf.to_str() ?? ""
+    // Buffer holds only ASCII or bytes copied from a valid str,
+    // so it is valid UTF-8 by construction; Err is unreachable
+    // and still fails closed to empty rather than partial text.
+    let buf_r = try buf.to_str()
+    match buf_r { .Ok(v) => v, .Err(_) => "" }
 }
 
 test "negative jwt every flip and truncation refused" {
@@ -2284,16 +2288,17 @@ test "jwks cache ttl cooldown and stale window" {
     }
     assert cache.expires_at == NOW + 600
     assert jwks_cache_decision(cache, "key-1", NOW + 10) is .Ok(v) && v is .UseCache
-    assert jwks_cache_decision(cache, "unknown-1", NOW + 10) is .Ok(v) && v is .Refresh
+    assert jwks_cache_decision(cache, "unknown-1", NOW + 10) is .Ok(v) && v is .Cooldown
     // Begin refresh: concurrent/unknown-kid decisions cool down.
-    let refreshing = match jwks_cache_begin_refresh(cache, NOW + 10) {
+    assert jwks_cache_begin_refresh(cache, NOW + 10) is .Err(_)
+    let refreshing = match jwks_cache_begin_refresh(cache, NOW + 61) {
         .Ok(v) => v, .Err(_) => cache,
     }
-    assert jwks_cache_decision(refreshing, "unknown-2", NOW + 11) is .Ok(v) && v is .Cooldown
-    assert jwks_cache_decision(refreshing, "unknown-3", NOW + 69) is .Ok(v) && v is .Cooldown
-    assert jwks_cache_begin_refresh(refreshing, NOW + 11) is .Err(_)
+    assert jwks_cache_decision(refreshing, "unknown-2", NOW + 62) is .Ok(v) && v is .Cooldown
+    assert jwks_cache_decision(refreshing, "unknown-3", NOW + 120) is .Ok(v) && v is .Cooldown
+    assert jwks_cache_begin_refresh(refreshing, NOW + 62) is .Err(_)
     // After cooldown an unknown kid may refresh again, once.
-    assert jwks_cache_decision(refreshing, "unknown-2", NOW + 71) is .Ok(v) && v is .Refresh
+    assert jwks_cache_decision(refreshing, "unknown-2", NOW + 122) is .Ok(v) && v is .Refresh
     // Known kid still usable fresh during refresh cooldown.
     assert jwks_cache_decision(refreshing, "key-1", NOW + 11) is .Ok(v) && v is .UseCache
     // Expired known kid: refresh; stale bounded to one hour.
@@ -2315,7 +2320,7 @@ test "jwks cache ttl cooldown and stale window" {
         .Ok(v) => v, .Err(_) => cache0,
     }
     assert no_store.expires_at == NOW
-    assert jwks_cache_decision(no_store, "key-1", NOW) is .Ok(v) && v is .Refresh
+    assert jwks_cache_decision(no_store, "key-1", NOW) is .Ok(v) && v is .Cooldown
     // Malformed inputs refused.
     assert jwks_cache_store(cache0, Vec.new<Jwk>(), "", NOW) is .Err(_)
     assert jwks_cache_store(cache0, keys, "max-age=-1", NOW) is .Err(_)
@@ -2354,7 +2359,7 @@ test "webauthn tokenbinding and extension outputs" {
     assert parse_client_extension_outputs("{\"appid\":\"yes\"}") is .Err(_)
     assert parse_client_extension_outputs("{\"largeBlob\":{\"blob\":\"not b64!\"}}") is .Err(_)
     let unknown_r = parse_client_extension_outputs("{\"futureExt\":{\"x\":1}}")
-    assert unknown_r is .Ok(v) && v.names.contains("futureExt")
+    assert unknown_r is .Err(_)
     // Authenticator extension data: ED map parsed, empty refused.
     let auth_data = Vec.new<u8>()
     let i: u64 = 0
@@ -2456,10 +2461,11 @@ test "audit jwks cooldown survives store and no-store stale" {
     let stored = match jwks_cache_store(refreshing, keys, "max-age=600", NOW + 5) {
         .Ok(v) => v, .Err(_) => cache0,
     }
-    assert stored.refresh_cooldown_until == NOW + 60
+    assert stored.refresh_cooldown_until == NOW + 65
     assert jwks_cache_decision(stored, "unknown-9", NOW + 6) is .Ok(v) && v is .Cooldown
     assert jwks_cache_decision(stored, "key-1", NOW + 6) is .Ok(v) && v is .UseCache
-    assert jwks_cache_decision(stored, "unknown-9", NOW + 61) is .Ok(v) && v is .Refresh
+    assert jwks_cache_decision(stored, "unknown-9", NOW + 61) is .Ok(v) && v is .Cooldown
+    assert jwks_cache_decision(stored, "unknown-9", NOW + 66) is .Ok(v) && v is .Refresh
     // no-store: immediately stale and never usable stale.
     let no_store = match jwks_cache_store(cache0, keys, "no-store", NOW) {
         .Ok(v) => v, .Err(_) => cache0,
@@ -2587,4 +2593,239 @@ test "audit saml c14n withcomments uri spelling" {
     assert verify_saml_response_signed(with_comments, saml_sp(),
         saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(m)
         && !m.contains("canonicalization method is refused")
+}
+
+test "audit2 ssrf single label and internal suffixes" {
+    for bad in [
+        "https://metadata/", "https://instance-data/",
+        "https://host.corp/", "https://host.intranet/",
+        "https://host.private/", "https://host.lan/",
+        "https://[0::ffff:a9fe:a9fe]/",
+        "https://[64:ff9b:1::a9fe:a9fe]/",
+        "https://[fec0::1]/", "https://[2002:a9fe:a9fe::]/",
+    ] {
+        assert discovery_url(bad) is .Err(_)
+    }
+}
+
+test "audit2 secure url ipv6 and host labels" {
+    assert !url_is_secure("https://[1:2]/")
+    assert !url_is_secure("https://[1::2::3]/")
+    assert !url_is_secure("https://[1:2:3:4:5:6:7:8:9]/")
+    assert !url_is_secure("https://-bad.example.com/")
+    assert !url_is_secure("https://bad-.example.com/")
+    assert url_is_secure("https://[2606:4700:4700::1111]/")
+    assert url_is_secure("https://[::ffff:8.8.8.8]/")
+    assert !url_is_secure("https://[::ffff:8.8.8.256]/")
+    let long_label = ""
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        long_label.push("a")
+        i = i + 1
+    }
+    assert !url_is_secure("https://${long_label}.example.com/")
+}
+
+test "audit2 content type charset spaces and cache control" {
+    assert http_response_context(200,
+        "application/json; charset = iso-8859-1", "no-store", "{}")
+        is .Err(m) && m.contains("charset")
+    assert http_response_context(200,
+        "application/json; charset = utf-8", "no-store", "{}") is .Ok(_)
+    assert http_cache_max_age("max-age = 60") is .Ok(v) && (v ?? 0) == 60
+    assert http_cache_max_age("s-maxage=30, max-age=60")
+        is .Ok(v) && (v ?? 0) == 30
+    assert http_cache_max_age("s-maxage=30, s-maxage=31") is .Err(_)
+}
+
+test "audit2 discovery binding and subject types" {
+    let no_subject = discovery_json().replace(
+        ",\"subject_types_supported\":[\"public\"]", "")
+    assert parse_discovery(no_subject, ISSUER) is .Err(m)
+        && m.contains("subject_types")
+    let d = match parse_discovery(discovery_json(), ISSUER) {
+        .Ok(v) => v, .Err(_) => client_discovery_blank(),
+    }
+    let evil = d.clone()
+    evil.token_endpoint = "https://127.0.0.1/token"
+    assert client_from_discovery(evil, .Public, "cid",
+        "https://app.example.com/callback", "", ["openid"]) is .Err(_)
+    assert revoke_request("https://evil.example.com/revoke",
+        client(), "tok-1", "") is .Err(_)
+    assert userinfo_request("https://127.0.0.1/userinfo", "at-1") is .Err(_)
+    assert userinfo_request_bound("https://evil.example.com/userinfo",
+        ISSUER, "at-1") is .Err(_)
+    assert userinfo_request_bound("https://issuer.example.com/userinfo",
+        ISSUER, "at-1") is .Ok(_)
+    assert end_session_url("https://evil.example.com/logout", client(),
+        "", "", "") is .Err(_)
+}
+
+test "audit2 jwt overflow and cache binding" {
+    // exp at i64 max with a short lifetime: refused, no panic.
+    let huge = signed(payload(9223372036854775807,
+        9223372036854775807 - 3600))
+    assert verify_id_token_hs256(huge, secret(), ISSUER, "cid",
+        NONCE, NOW, 300) is .Err(_)
+    let t = Tokens {
+        access_token: "at", token_type: "Bearer", expires_in: 60,
+        expires_at: 9223372036854775807, refresh_token: "",
+        id_token: "", scope: "",
+    }
+    assert !tokens_expired(t, NOW, 300)
+    assert tokens_expired(t, 9223372036854775807, 300)
+    assert jwks_cache_new("https://127.0.0.1", "https://issuer.example.com/jwks")
+        is .Err(_)
+    let bad_cache = JwksCache {
+        issuer: "https://127.0.0.1", jwks_uri: "https://issuer.example.com/jwks",
+        keys: [], fetched_at: 0, expires_at: NOW,
+        refresh_cooldown_until: 0, stale_until: NOW + 3600,
+    }
+    assert jwks_cache_refresh_failed(bad_cache, NOW) is .Err(_)
+    assert !jwks_cache_may_use_stale(bad_cache, "key-1", NOW + 10)
+}
+
+test "audit2 jwks cross type key ops kid" {
+    let x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+    assert parse_jwks("{\"keys\":[{\"kty\":\"OKP\",\"kid\":\"k1\",\"crv\":\"Ed25519\",\"x\":\"${x}\",\"k\":\"c2VjcmV0\"}]}")
+        is .Err(_)
+    assert parse_jwks("{\"keys\":[{\"kty\":\"OKP\",\"kid\":\"k1\",\"crv\":\"Ed25519\",\"x\":\"${x}\",\"n\":\"abcd\"}]}")
+        is .Err(_)
+    assert parse_jwks("{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"${x}\"}]}")
+        is .Err(_)
+    assert parse_jwks("{\"keys\":[{\"kty\":\"OKP\",\"kid\":\"k1\",\"crv\":\"Ed25519\",\"x\":\"${x}\",\"key_ops\":[\"verify\",\"wrapKey\"]}]}")
+        is .Ok(_)
+    assert parse_jwks("{\"keys\":[{\"kty\":\"OKP\",\"kid\":\"k1\",\"crv\":\"Ed25519\",\"x\":\"${x}\",\"key_ops\":[\"verify\",\"sign\"]}]}")
+        is .Err(_)
+}
+
+test "audit2 callback query redirect and pending expiry" {
+    let c = client()
+    c.redirect_uri = "https://app.example.com/callback?tenant=1"
+    let p = match begin_auth(c, ent(1), ent(41), ent(81), NOW, 600) {
+        .Ok(v) => v, .Err(_) => pending(),
+    }
+    assert parse_callback_url(
+        "https://app.example.com/callback?tenant=1&code=code-1&state=${p.state}",
+        p, NOW + 10) is .Ok(v) && v.code == "code-1"
+    assert parse_callback("code=code-1&state=${p.state}", p, p.expires_at)
+        is .Err(m) && m.contains("expired")
+    assert sign_jwt_hs256(payload(NOW + 3600, NOW), secret(), "bad kid")
+        is .Err(_)
+}
+
+test "audit2 ed25519 off curve and mixed order" {
+    assert !ed25519_point_valid(wa_hex(
+        "0200000000000000000000000000000000000000000000000000000000000000"))
+    // Base point plus the order-2 point: on-curve, mixed order.
+    assert !ed25519_point_valid(wa_hex(
+        "9599999999999999999999999999999999999999999999999999999999999919"))
+    assert ed25519_point_valid(wa_hex(
+        "5866666666666666666666666666666666666666666666666666666666666666"))
+}
+
+test "audit2 saml b64 utf8 nameid freshness replay" {
+    assert b64_decode_ws("éé") is .Err(_)
+    assert parse_saml_response_post_unverified("é") is .Err(_)
+    let wrong_format = saml_good_xml().replace(
+        "nameid-format:emailAddress", "nameid-format:persistent")
+    assert verify_saml_response(wrong_format, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("NameID Format")
+    let wrong_qualifier = saml_good_xml().replace(
+        "<saml:NameID Format=",
+        "<saml:NameID SPNameQualifier=\"https://other.example.com/saml\" Format=")
+    assert verify_saml_response(wrong_qualifier, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("SPNameQualifier")
+    let stale_issue = saml_good_xml().replace(
+        "IssueInstant=\"2030-01-01T00:00:00Z\" Destination",
+        "IssueInstant=\"2029-12-31T20:00:00Z\" Destination")
+    assert verify_saml_response(stale_issue, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("IssueInstant")
+    let parsed_r = parse_saml_response_unverified(saml_good_xml())
+    assert parsed_r is .Ok(_)
+    let parsed = match parsed_r {
+        .Ok(v) => v,
+        .Err(_) => SamlResponse {
+            id: "", issue_instant: 0, destination: "",
+            in_response_to: "", issuer: "", status_code: "",
+            sub_status_code: "", assertion_id: "",
+            assertion_issuer: "", name_id: "", name_id_format: "",
+            name_qualifier: "", sp_name_qualifier: "",
+            assertion_issue_instant: 0, session_index: "",
+            session_not_on_or_after: 0, authn_instant: 0,
+            authn_context_class_ref: "", conditions_not_before: 0,
+            conditions_not_on_or_after: 0, audiences: [],
+            audience_restrictions: [], recipient: "",
+            subject_not_before: 0, subject_not_on_or_after: 0,
+            subject_in_response_to: "", attributes: [],
+            response_signature_present: false,
+            assertion_signature_present: false,
+        },
+    }
+    let cache1 = saml_replay_check(saml_replay_cache_new(), parsed, NOW + 60)
+    assert cache1 is .Ok(_)
+    let cache = match cache1 {
+        .Ok(v) => v, .Err(_) => saml_replay_cache_new(),
+    }
+    assert saml_replay_check(cache, parsed, NOW + 61) is .Err(m)
+        && m.contains("replay")
+}
+
+test "audit2 saml attribute nested and xml parser" {
+    let nested = saml_good_xml().replace(
+        "<saml:AttributeValue>admins</saml:AttributeValue>",
+        "<saml:AttributeValue><evil>admins</evil></saml:AttributeValue>")
+    assert parse_saml_response_unverified(nested) is .Err(m)
+        && m.contains("text only")
+    assert xml_parse_document("<a:b:c/>") is .Err(_)
+    assert xml_parse_document("<a/>") is .Ok(_)
+    assert xml_parse_document(
+        "<r xmlns:a=\"urn:x\" xmlns:b=\"urn:x\" a:id=\"1\" b:id=\"2\"/>")
+        is .Err(m) && m.contains("duplicate expanded")
+    assert xml_parse_document("<r>]]></r>") is .Err(_)
+    assert xml_parse_document("<r>&#xFFFE;</r>") is .Err(_)
+    assert xml_parse_document("<r xml:lang=\"en\"/>") is .Ok(_)
+    assert xml_parse_document("<?xmlfoo?><r/>") is .Err(_)
+    assert xml_parse_document(
+        "<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><r/>") is .Err(_)
+    assert xml_parse_document(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><r/>") is .Ok(_)
+    assert xml_parse_document("<r>text<child/></r>") is .Err(m)
+        && m.contains("mixed content")
+    assert xml_parse_document("<café/>") is .Ok(_)
+}
+
+test "audit2 saml transform order and authn request" {
+    let key = saml_idp_key_rsa(wa_hex(RSA_N_HEX), wa_hex("010001"))
+    let swapped = SAML_DOC_ASSERT_RSA.replace(
+        "<ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/>",
+        "<ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/>")
+    assert verify_saml_response_signed(swapped, saml_sp(), saml_idp(),
+        key, saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("transform")
+    assert saml_authn_request_xml(saml_sp(), saml_idp(),
+        "_req12345678", NOW, true, true) is .Err(_)
+    let req = saml_authn_request_xml(saml_sp(), saml_idp(),
+        "_req12345678", NOW, false, false)
+    assert req is .Ok(v) && v.contains("AllowCreate=\"false\"")
+}
+
+test "audit2 origin fetch webauthn misc" {
+    assert origin_allowed("HTTPS://APP.EXAMPLE.COM:443/",
+        "https://app.example.com")
+    assert origin_allowed("https://app.example.com/",
+        "https://app.example.com:443")
+    assert !fetch_site_allowed("same-site")
+    assert webauthn_ceremony("authentication", ent(7), "co.uk",
+        ["https://example.co.uk"], NOW, 600, false) is .Err(_)
+    assert webauthn_ceremony("authentication", ent(7), "github.io",
+        ["https://example.github.io"], NOW, 600, false) is .Err(_)
+    assert webauthn_ceremony("authentication", ent(7), "localhost",
+        ["http://[::1]:3000"], NOW, 600, false) is .Ok(_)
+    assert parse_client_extension_outputs("{\"unknownExt\":true}")
+        is .Err(_)
 }

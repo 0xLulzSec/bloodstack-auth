@@ -134,12 +134,15 @@ def _edwards(p, q):
 
 
 def _scalarmult(p, e):
-    if e == 0:
-        return (0, 1)
-    q = _scalarmult(p, e // 2)
-    q = _edwards(q, q)
-    if e & 1:
-        q = _edwards(q, p)
+    # Iterative double-and-add: recursion depth would grow with
+    # the scalar bit length for no benefit.
+    q = (0, 1)
+    addend = p
+    while e:
+        if e & 1:
+            q = _edwards(q, addend)
+        addend = _edwards(addend, addend)
+        e >>= 1
     return q
 
 
@@ -266,7 +269,7 @@ DISCOVERY = {
     "jwks_uri": "https://issuer.example.com/jwks",
     "userinfo_endpoint": "https://issuer.example.com/userinfo",
     "revocation_endpoint": "https://issuer.example.com/revoke",
-    "response_types_supported": ["code"],
+    "response_types_supported": ["code"], "subject_types_supported": ["public"],
     "grant_types_supported": ["authorization_code", "refresh_token"],
     "code_challenge_methods_supported": ["S256"],
     "id_token_signing_alg_values_supported": ["HS256", "EdDSA", "RS256"],
