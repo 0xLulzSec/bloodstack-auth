@@ -1,7 +1,7 @@
-/// OAuth 2.0 with PKCE, OpenID Connect, signed session cookies, and CSRF tokens for Blood applications.
+/// OAuth 2.0 with PKCE, OpenID Connect (HS256/EdDSA/RS256/ES256 ID tokens), WebAuthn/passkeys, SAML 2.0 with XML Signature verification, signed session cookies, and CSRF tokens for Blood applications. Pure-Blood RSA/ECDSA verification included.
 Package {
     name: "bloodstack_auth"
-    version: "0.1.0"
+    version: "0.3.0"
     toolchain: "0.0.28"
     entry: "bloodstack_auth.main"
     caps: [.Stdio, .Random]

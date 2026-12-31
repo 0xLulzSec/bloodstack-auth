@@ -8,10 +8,10 @@ namespace bloodstack_auth
 // - PKCE S256 only; the plain method is refused everywhere.
 // - state and nonce are 256-bit, compared in constant time, and the
 //   pending authorization request carries an expiry.
-// - JWT verification uses an alg allowlist (HS256, EdDSA). Tokens
-//   naming any other alg, including none and RS256, fail closed.
-//   std.crypto offers no RSA or ECDSA verification, so RS256 and
-//   ES256 ID tokens cannot be verified by this package; see README.
+// - JWT verification uses an alg allowlist (HS256, EdDSA, RS256,
+//   RS384, RS512, ES256, ES384, ES512). Tokens naming any other
+//   alg, including none, fail closed. RSA and ECDSA verification
+//   is pure Blood in crypto.blood, since std.crypto offers neither.
 // - Signatures and MACs are checked before claims are trusted, and
 //   every secret comparison goes through std.crypto.ct_eq.
 // - Endpoints and redirect URIs must be https, except loopback http
@@ -1078,7 +1078,7 @@ pub fn client_from_discovery(d: Discovery, client_id: str, redirect_uri: str, cl
     c
 }
 
-// ---------- JWT verification (HS256 and EdDSA) ----------
+// ---------- JWT verification (HS256, EdDSA, RS256-family, ES256-family) ----------
 
 pub struct JwtHeader {
     pub alg: str
@@ -1372,7 +1372,7 @@ pub fn verify_id_token_hs256(token: str, secret: Vec<u8>, issuer: str, audience:
         .Err(m) => return .Err(m),
     }
     if parts.header.alg != "HS256" {
-        return .Err("unsupported id_token alg ${parts.header.alg}: this package verifies HS256 and EdDSA only")
+        return .Err("unsupported id_token alg ${parts.header.alg}: this verifier accepts HS256 only")
     }
     if !hs256_signature_ok(parts, secret) {
         return .Err("token signature does not verify")
@@ -1390,9 +1390,69 @@ pub fn verify_id_token_eddsa(token: str, public_key: Vec<u8>, issuer: str, audie
         .Err(m) => return .Err(m),
     }
     if parts.header.alg != "EdDSA" {
-        return .Err("unsupported id_token alg ${parts.header.alg}: this package verifies HS256 and EdDSA only")
+        return .Err("unsupported id_token alg ${parts.header.alg}: this verifier accepts EdDSA only")
     }
     if !eddsa_signature_ok(parts, public_key) {
+        return .Err("token signature does not verify")
+    }
+    claims_from_payload(parts.payload_json, issuer, audience, nonce, true, true, now, leeway_seconds, 86400)
+}
+
+priv fn strip_leading_zeros(bs: Vec<u8>) -> Vec<u8> {
+    let i: u64 = 0
+    loop {
+        if i + 1 >= bs.len() { break }
+        if bs[i] != 0 { break }
+        i = i + 1
+    }
+    bytes_slice(bs, i, bs.len())
+}
+
+// Maps a JWS alg to (family, hash, curve); empty family = refused.
+priv fn jws_alg_info(alg: str) -> Vec<str> {
+    if alg == "RS256" { return ["RSA", "SHA-256", ""] }
+    if alg == "RS384" { return ["RSA", "SHA-384", ""] }
+    if alg == "RS512" { return ["RSA", "SHA-512", ""] }
+    if alg == "ES256" { return ["EC", "SHA-256", "P-256"] }
+    if alg == "ES384" { return ["EC", "SHA-384", "P-384"] }
+    if alg == "ES512" { return ["EC", "SHA-512", "P-521"] }
+    ["", "", ""]
+}
+
+// Verifies an RS256 ID token against an RSA public key (modulus
+// and exponent big-endian, 2048 to 4096 bits). This is the alg
+// most hosted providers use by default.
+pub fn verify_id_token_rs256(token: str, modulus: Vec<u8>, exponent: Vec<u8>, issuer: str, audience: str, nonce: str, now: i64, leeway_seconds: i64) -> Result<Claims, str> {
+    let e = verify_context_error(issuer, audience, nonce, true, now, leeway_seconds)
+    if !e.is_empty() { return .Err(e) }
+    let parts_r = split_jwt(token)
+    let parts = match parts_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if parts.header.alg != "RS256" {
+        return .Err("unsupported id_token alg ${parts.header.alg}: this verifier accepts RS256 only")
+    }
+    if !rsa_pkcs1_v15_verify(strip_leading_zeros(modulus), strip_leading_zeros(exponent), "SHA-256", bytes_of(parts.signing_input), parts.signature) {
+        return .Err("token signature does not verify")
+    }
+    claims_from_payload(parts.payload_json, issuer, audience, nonce, true, true, now, leeway_seconds, 86400)
+}
+
+// Verifies an ES256 ID token against a P-256 public point (x and
+// y, 32 bytes each). The JWS signature is raw r||s.
+pub fn verify_id_token_es256(token: str, x: Vec<u8>, y: Vec<u8>, issuer: str, audience: str, nonce: str, now: i64, leeway_seconds: i64) -> Result<Claims, str> {
+    let e = verify_context_error(issuer, audience, nonce, true, now, leeway_seconds)
+    if !e.is_empty() { return .Err(e) }
+    let parts_r = split_jwt(token)
+    let parts = match parts_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if parts.header.alg != "ES256" {
+        return .Err("unsupported id_token alg ${parts.header.alg}: this verifier accepts ES256 only")
+    }
+    if !ecdsa_verify("P-256", x, y, "SHA-256", bytes_of(parts.signing_input), parts.signature) {
         return .Err("token signature does not verify")
     }
     claims_from_payload(parts.payload_json, issuer, audience, nonce, true, true, now, leeway_seconds, 86400)
@@ -1412,7 +1472,7 @@ pub fn verify_jwt_hs256(token: str, secret: Vec<u8>, issuer: str, audience: str,
         .Err(m) => return .Err(m),
     }
     if parts.header.alg != "HS256" {
-        return .Err("unsupported token alg ${parts.header.alg}: this package verifies HS256 and EdDSA only")
+        return .Err("unsupported token alg ${parts.header.alg}: this verifier accepts HS256 only")
     }
     if !hs256_signature_ok(parts, secret) {
         return .Err("token signature does not verify")
@@ -1449,6 +1509,9 @@ pub struct Jwk {
     pub key_use: str
     pub crv: str
     pub x: str
+    pub y: str
+    pub n: str
+    pub e: str
     pub k: str
 }
 
@@ -1512,13 +1575,29 @@ pub fn parse_jwks(json: str) -> Result<Vec<Jwk>, str> {
             .Ok(v) => v,
             .Err(m) => return .Err(m),
         }
+        let y_r = opt_str(entry_json, entry_keys, "y")
+        let y = match y_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let n_r = opt_str(entry_json, entry_keys, "n")
+        let n = match n_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let e_r = opt_str(entry_json, entry_keys, "e")
+        let e_value = match e_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
         let k_r = opt_str(entry_json, entry_keys, "k")
         let k = match k_r {
             .Ok(v) => v,
             .Err(m) => return .Err(m),
         }
         if kty.len() > 16 || kid.len() > 128 || alg.len() > 16 || key_use.len() > 16
-            || crv.len() > 32 || x.len() > 512 || k.len() > 512 {
+            || crv.len() > 32 || x.len() > 512 || y.len() > 512
+            || n.len() > 1024 || e_value.len() > 64 || k.len() > 512 {
             return .Err("jwks entry field is too long")
         }
         if has_control(kty) || has_control(kid) || has_control(alg) {
@@ -1538,6 +1617,9 @@ pub fn parse_jwks(json: str) -> Result<Vec<Jwk>, str> {
             key_use: key_use,
             crv: crv,
             x: x,
+            y: y,
+            n: n,
+            e: e_value,
             k: k,
         })
         if out.len() > 32 { return .Err("jwks has too many keys") }
@@ -1548,9 +1630,12 @@ pub fn parse_jwks(json: str) -> Result<Vec<Jwk>, str> {
 
 // Verifies an ID token against a parsed JWKS. The token must name
 // a kid, exactly one key may carry it, and the key type must match
-// the alg: oct for HS256, OKP Ed25519 for EdDSA. RSA and EC keys,
-// and tokens naming RS256 or ES256, fail closed with an explicit
-// unsupported-alg error rather than a signature guess.
+// the alg: oct for HS256, OKP Ed25519 for EdDSA, RSA for
+// RS256/RS384/RS512, EC with the matching curve for
+// ES256/ES384/ES512. The alg allowlist is fixed here, never taken
+// from the token beyond selecting among these verifiers, so an
+// RS256 token can never be checked as HMAC against the RSA modulus
+// or any other key-confusion variant.
 pub fn verify_id_token_jwks(token: str, keys: Vec<Jwk>, issuer: str, audience: str, nonce: str, now: i64, leeway_seconds: i64) -> Result<Claims, str> {
     let e = verify_context_error(issuer, audience, nonce, true, now, leeway_seconds)
     if !e.is_empty() { return .Err(e) }
@@ -1560,8 +1645,9 @@ pub fn verify_id_token_jwks(token: str, keys: Vec<Jwk>, issuer: str, audience: s
         .Err(m) => return .Err(m),
     }
     let alg = parts.header.alg
-    if alg != "HS256" && alg != "EdDSA" {
-        return .Err("unsupported id_token alg ${alg}: this package verifies HS256 and EdDSA only")
+    let info = jws_alg_info(alg)
+    if alg != "HS256" && alg != "EdDSA" && info[0].is_empty() {
+        return .Err("unsupported id_token alg ${alg}")
     }
     if parts.header.kid.is_empty() {
         return .Err("token kid is required for JWKS verification")
@@ -1582,6 +1668,7 @@ pub fn verify_id_token_jwks(token: str, keys: Vec<Jwk>, issuer: str, audience: s
     if !key.alg.is_empty() && key.alg != alg {
         return .Err("JWKS key alg does not match the token alg")
     }
+    let signing_input = bytes_of(parts.signing_input)
     if alg == "HS256" {
         if key.kty != "oct" { return .Err("JWKS key type does not match HS256") }
         let secret_r = b64url_decode(key.k)
@@ -1594,7 +1681,7 @@ pub fn verify_id_token_jwks(token: str, keys: Vec<Jwk>, issuer: str, audience: s
         if !hs256_signature_ok(parts, secret) {
             return .Err("token signature does not verify")
         }
-    } else {
+    } else if alg == "EdDSA" {
         if key.kty != "OKP" || key.crv != "Ed25519" {
             return .Err("JWKS key type does not match EdDSA")
         }
@@ -1604,6 +1691,40 @@ pub fn verify_id_token_jwks(token: str, keys: Vec<Jwk>, issuer: str, audience: s
             .Err(m) => return .Err(m),
         }
         if !eddsa_signature_ok(parts, public_key) {
+            return .Err("token signature does not verify")
+        }
+    } else if info[0] == "RSA" {
+        if key.kty != "RSA" {
+            return .Err("JWKS key type does not match ${alg}")
+        }
+        let modulus_r = b64url_decode(key.n)
+        let modulus = match modulus_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let exponent_r = b64url_decode(key.e)
+        let exponent = match exponent_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if !rsa_pkcs1_v15_verify(strip_leading_zeros(modulus), strip_leading_zeros(exponent), info[1], signing_input, parts.signature) {
+            return .Err("token signature does not verify")
+        }
+    } else {
+        if key.kty != "EC" || key.crv != info[2] {
+            return .Err("JWKS key type does not match ${alg}")
+        }
+        let x_r = b64url_decode(key.x)
+        let x = match x_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let y_r = b64url_decode(key.y)
+        let y = match y_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if !ecdsa_verify(info[2], x, y, info[1], signing_input, parts.signature) {
             return .Err("token signature does not verify")
         }
     }

@@ -335,7 +335,7 @@ test "jwks verification" {
     let rs_header = b64url_encode(bytes_of("{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"rsa-1\"}"))
     let rs_token = "${rs_header}.${body}.AAAA"
     let r = verify_id_token_jwks(rs_token, rsa_keys, ISSUER, "cid", NONCE, NOW, 60)
-    assert r is .Err(m) && m.contains("unsupported id_token alg RS256")
+    assert r is .Err(_)
     let dup_jwks = "{\"keys\":[{\"kty\":\"oct\",\"kid\":\"key-1\",\"k\":\"${oct}\"},{\"kty\":\"oct\",\"kid\":\"key-1\",\"k\":\"${oct}\"}]}"
     assert parse_jwks(dup_jwks) is .Err(_)
     assert parse_jwks("{\"keys\":[]}") is .Err(_)
@@ -431,4 +431,715 @@ test "csrf double submit and origin" {
     assert fetch_site_allowed("same-origin")
     assert fetch_site_allowed("same-site")
     assert !fetch_site_allowed("cross-site")
+}
+
+// ---------- WebAuthn fixtures ----------
+// Ed25519 key from the RFC 8032 test vector seed; signatures over
+// authenticatorData || SHA-256(clientDataJSON) generated offline
+// and pinned here as hex. rp id example.com, origin
+// https://example.com, challenge bytes 0..31, credential id
+// bytes 16..31.
+
+const WA_CLIENT_CREATE: str = "{\"type\":\"webauthn.create\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"origin\":\"https://example.com\",\"crossOrigin\":false}"
+const WA_CLIENT_GET: str = "{\"type\":\"webauthn.get\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"origin\":\"https://example.com\",\"crossOrigin\":false}"
+const WA_COSE_EDDSA: str = "a4010103272006215820d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+const WA_ATT_NONE: str = "a363666d74646e6f6e656761747453746d74a06861757468446174615871a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d00000000000000000000000000000000000000000010101112131415161718191a1b1c1d1e1fa4010103272006215820d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+const WA_ATT_PACKED: str = "a363666d74667061636b65646761747453746d74a263616c6727637369675840efecf2372f0e7dd665a79a59aee5bbef2ef4472809e0bfd66d426a210c9619f5ee29b01fed8640f528b8f334dda08d3336af5a204198a9acad380b361fa26f006861757468446174615871a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d00000000000000000000000000000000000000000010101112131415161718191a1b1c1d1e1fa4010103272006215820d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+const WA_ATT_PACKED_X5C: str = "a363666d74667061636b65646761747453746d74a363616c6727637369675840efecf2372f0e7dd665a79a59aee5bbef2ef4472809e0bfd66d426a210c9619f5ee29b01fed8640f528b8f334dda08d3336af5a204198a9acad380b361fa26f0063783563814230006861757468446174615871a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d00000000000000000000000000000000000000000010101112131415161718191a1b1c1d1e1fa4010103272006215820d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+const WA_ATT_TPM: str = "a363666d746374706d6761747453746d74a06861757468446174615871a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d00000000000000000000000000000000000000000010101112131415161718191a1b1c1d1e1fa4010103272006215820d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+const WA_ATT_ES256: str = "a363666d74646e6f6e656761747453746d74a06861757468446174615894a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d00000000000000000000000000000000000000000010101112131415161718191a1b1c1d1e1fa5010203262001215820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f225820202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+const WA_AUTH_ASSERT: str = "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d00000007"
+const WA_SIG_ASSERT: str = "b3ae8187c31ec9183f2d1d18fa08e53a64b73205ae944c216a98e5b49d5afa18ff89ed7c0bc48ee6a9045f70bc7544d11b8fbd342962965fb1d851341a81e803"
+const WA_AUTH_ASSERT_NOUV: str = "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471900000007"
+const WA_SIG_ASSERT_NOUV: str = "92e0ab054320a35018ec211f686f33b320ee00e03a0a2aefa99cf1f19c8a946a82356563909d4b50321be6ab316f4b905c97b40415634bd0dc7197b011e18e07"
+const WA_AUTH_ASSERT_ZERO: str = "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19471d00000000"
+const WA_SIG_ASSERT_ZERO: str = "64b693eba38f2e3f80ad1aafe543d8aeb5764bf97f494c5c5347afec038ef10e0ce5f58f950e78d67758ece5fa3d3d776c3d172b28acef8f5a2f342098b38308"
+
+fn wa_hex(s: str) -> Vec<u8> {
+    match hex_decode(s) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+}
+
+fn wa_challenge() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        out.push(i.to_u8())
+        i = i + 1
+    }
+    out
+}
+
+fn wa_cred_id() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 16
+    loop {
+        if i >= 32 { break }
+        out.push(i.to_u8())
+        i = i + 1
+    }
+    out
+}
+
+fn wa_ceremony() -> WebAuthnCeremony {
+    let r = webauthn_ceremony(
+        wa_challenge(), "example.com", ["https://example.com"], NOW, 300, true)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => WebAuthnCeremony {
+            challenge: Vec.new<u8>(),
+            rp_id: "",
+            origins: Vec.new<str>(),
+            expires_at: 0,
+            require_user_verification: false,
+        },
+    }
+}
+
+fn wa_stored(sign_count: u64) -> StoredCredential {
+    StoredCredential {
+        credential_id: wa_cred_id(),
+        public_key_cose: wa_hex(WA_COSE_EDDSA),
+        sign_count: sign_count,
+        user_handle: bytes_of("user-42"),
+    }
+}
+
+test "cbor rfc8949 vectors" {
+    assert cbor_decode(wa_hex("00")) is .Ok(v) && v.kind == "uint" && v.int_value == 0
+    assert cbor_decode(wa_hex("17")) is .Ok(v) && v.int_value == 23
+    assert cbor_decode(wa_hex("1818")) is .Ok(v) && v.int_value == 24
+    assert cbor_decode(wa_hex("18ff")) is .Ok(v) && v.int_value == 255
+    assert cbor_decode(wa_hex("190100")) is .Ok(v) && v.int_value == 256
+    assert cbor_decode(wa_hex("19ffff")) is .Ok(v) && v.int_value == 65535
+    assert cbor_decode(wa_hex("1a00010000")) is .Ok(v) && v.int_value == 65536
+    assert cbor_decode(wa_hex("20")) is .Ok(v) && v.kind == "nint" && v.int_value == -1
+    assert cbor_decode(wa_hex("37")) is .Ok(v) && v.int_value == -24
+    assert cbor_decode(wa_hex("3818")) is .Ok(v) && v.int_value == -25
+    assert cbor_decode(wa_hex("38ff")) is .Ok(v) && v.int_value == -256
+    assert cbor_decode(wa_hex("6449455446")) is .Ok(v) && v.text_value == "IETF"
+    assert cbor_decode(wa_hex("420102")) is .Ok(v) && v.bytes_value.len() == 2
+    assert cbor_decode(wa_hex("8201820203")) is .Ok(v) && v.items.len() == 2
+    assert cbor_decode(wa_hex("a20102616101")) is .Ok(v) && v.keys.len() == 2
+    assert cbor_decode(wa_hex("f6")) is .Ok(v) && v.kind == "null"
+    assert cbor_decode(wa_hex("f5")) is .Ok(v) && v.kind == "bool" && v.bool_value
+}
+
+test "cbor strictness" {
+    assert cbor_decode(wa_hex("1800")) is .Err(_)
+    assert cbor_decode(wa_hex("1900ff")) is .Err(_)
+    assert cbor_decode(wa_hex("5f")) is .Err(_)
+    assert cbor_decode(wa_hex("9fff")) is .Err(_)
+    assert cbor_decode(wa_hex("0000")) is .Err(_)
+    assert cbor_decode(wa_hex("a201010102")) is .Err(_)
+    assert cbor_decode(wa_hex("f93c00")) is .Err(_)
+    assert cbor_decode(wa_hex("f814")) is .Err(_)
+    assert cbor_decode(wa_hex("c100")) is .Err(_)
+    assert cbor_decode(wa_hex("62fffe")) is .Err(_)
+    assert cbor_decode(wa_hex("830102")) is .Err(_)
+    assert cbor_decode(Vec.new<u8>()) is .Err(_)
+    let deep = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 24 { break }
+        deep.push(0x81)
+        i = i + 1
+    }
+    deep.push(0)
+    assert cbor_decode(deep) is .Err(_)
+}
+
+test "cose key parsing" {
+    let r = parse_cose_key(wa_hex(WA_COSE_EDDSA))
+    assert r is .Ok(v) && v.kty == 1 && v.alg == -8 && v.crv == 6 && v.x.len() == 32
+    let es = "a5010203262001215820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f225820202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+    assert parse_cose_key(wa_hex(es)) is .Ok(v) && v.kty == 2 && v.alg == -7 && v.y.len() == 32
+    // OKP key naming ES256 alg is a mismatch and is refused.
+    let bad_alg = "a4010103262006215820d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    assert parse_cose_key(wa_hex(bad_alg)) is .Err(_)
+    // Unknown label.
+    let bad_label = "a201010901"
+    assert parse_cose_key(wa_hex(bad_label)) is .Err(_)
+    assert parse_cose_key(wa_hex("a0")) is .Err(_)
+}
+
+test "webauthn ceremony and options" {
+    assert webauthn_ceremony(wa_challenge(), "example.com",
+        ["https://app.example.com"], NOW, 300, true) is .Ok(_)
+    assert webauthn_ceremony(wa_challenge(), "example.com",
+        ["https://evil-example.com"], NOW, 300, true) is .Err(_)
+    assert webauthn_ceremony(wa_challenge(), "Example.com",
+        ["https://example.com"], NOW, 300, true) is .Err(_)
+    assert webauthn_ceremony(bytes_of("short"), "example.com",
+        ["https://example.com"], NOW, 300, true) is .Err(_)
+    assert webauthn_ceremony(wa_challenge(), "example.com",
+        ["http://example.com"], NOW, 300, true) is .Err(_)
+    assert webauthn_ceremony(wa_challenge(), "com",
+        ["https://example.com"], NOW, 300, true) is .Err(_)
+    assert webauthn_ceremony(wa_challenge(), "localhost",
+        ["http://localhost:3000"], NOW, 300, false) is .Ok(_)
+    let reg = webauthn_registration_options_json(wa_ceremony(), "Example",
+        bytes_of("user-42"), "user@example.com", "User", 60000,
+        [wa_cred_id()], "none")
+    assert reg is .Ok(v) && v.contains("\"alg\":-8")
+        && v.contains("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
+        && v.contains("EBESExQVFhcYGRobHB0eHw")
+        && v.contains("\"userVerification\":\"required\"")
+    let auth = webauthn_authentication_options_json(wa_ceremony(), 60000, [wa_cred_id()])
+    assert auth is .Ok(v) && v.contains("\"rpId\":\"example.com\"")
+    assert webauthn_registration_options_json(wa_ceremony(), "Example",
+        bytes_of("user-42"), "u", "U", 60000, Vec.new<Vec<u8>>(), "bogus") is .Err(_)
+}
+
+test "webauthn registration none and packed" {
+    let none_r = verify_webauthn_registration(wa_ceremony(),
+        bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_NONE), NOW + 10, ["none", "packed"])
+    assert none_r is .Ok(v) && v.attestation_format == "none"
+        && !v.attestation_verified && v.cose_key.alg == -8
+        && v.credential_id.len() == 16 && v.sign_count == 0
+        && v.backup_eligible && v.backup_state && v.user_verified
+    let packed_r = verify_webauthn_registration(wa_ceremony(),
+        bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_PACKED), NOW + 10, ["packed"])
+    assert packed_r is .Ok(v) && v.attestation_verified
+    // Policy refusal: packed not allowed.
+    assert verify_webauthn_registration(wa_ceremony(),
+        bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_PACKED), NOW + 10, ["none"]) is .Err(_)
+    // x5c chain and other formats fail closed.
+    assert verify_webauthn_registration(wa_ceremony(),
+        bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_PACKED_X5C), NOW + 10, ["packed"]) is .Err(_)
+    assert verify_webauthn_registration(wa_ceremony(),
+        bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_TPM), NOW + 10, ["tpm"]) is .Err(_)
+    // ES256 credential with an off-curve point is refused.
+    assert verify_webauthn_registration(wa_ceremony(),
+        bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_ES256), NOW + 10, ["none"]) is .Err(_)
+}
+
+test "webauthn registration refusals" {
+    let wrong_challenge = "{\"type\":\"webauthn.create\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9\",\"origin\":\"https://example.com\",\"crossOrigin\":false}"
+    assert verify_webauthn_registration(wa_ceremony(),
+        bytes_of(wrong_challenge), wa_hex(WA_ATT_NONE), NOW + 10, ["none"]) is .Err(_)
+    let wrong_origin = "{\"type\":\"webauthn.create\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"origin\":\"https://evil.example.com\",\"crossOrigin\":false}"
+    assert verify_webauthn_registration(wa_ceremony(),
+        bytes_of(wrong_origin), wa_hex(WA_ATT_NONE), NOW + 10, ["none"]) is .Err(_)
+    let wrong_type = "{\"type\":\"webauthn.get\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"origin\":\"https://example.com\",\"crossOrigin\":false}"
+    assert verify_webauthn_registration(wa_ceremony(),
+        bytes_of(wrong_type), wa_hex(WA_ATT_NONE), NOW + 10, ["none"]) is .Err(_)
+    let cross = "{\"type\":\"webauthn.create\",\"challenge\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"origin\":\"https://example.com\",\"crossOrigin\":true}"
+    assert verify_webauthn_registration(wa_ceremony(),
+        bytes_of(cross), wa_hex(WA_ATT_NONE), NOW + 10, ["none"]) is .Err(_)
+    // Expired ceremony.
+    assert verify_webauthn_registration(wa_ceremony(),
+        bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_NONE), NOW + 301, ["none"]) is .Err(_)
+    // Tampered packed signature (last sig byte flipped in fixture copy).
+    let tampered = wa_hex(WA_ATT_PACKED)
+    tampered[80] = tampered[80] ^ 1
+    assert verify_webauthn_registration(wa_ceremony(),
+        bytes_of(WA_CLIENT_CREATE), tampered, NOW + 10, ["packed"]) is .Err(_)
+}
+
+test "webauthn authentication eddsa" {
+    let r = verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10)
+    assert r is .Ok(v) && v.new_sign_count == 7 && v.user_verified
+    // Counter must advance.
+    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(7),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
+    // Zero counter on both sides is accepted (synced passkey).
+    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT_ZERO),
+        wa_hex(WA_SIG_ASSERT_ZERO), Vec.new<u8>(), NOW + 10) is .Ok(_)
+    // Bad signature.
+    let bad_sig = wa_hex(WA_SIG_ASSERT)
+    bad_sig[63] = bad_sig[63] ^ 1
+    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        bad_sig, bytes_of("user-42"), NOW + 10) is .Err(_)
+    // Wrong credential id and wrong user handle.
+    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        ent(1), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-42"), NOW + 10) is .Err(_)
+    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_SIG_ASSERT), bytes_of("user-99"), NOW + 10) is .Err(_)
+    // UV required by ceremony but assertion lacks it.
+    assert verify_webauthn_authentication(wa_ceremony(), wa_stored(0),
+        wa_cred_id(), bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT_NOUV),
+        wa_hex(WA_SIG_ASSERT_NOUV), bytes_of("user-42"), NOW + 10) is .Err(_)
+}
+
+test "authenticator data parsing" {
+    let r = parse_authenticator_data(wa_hex(WA_AUTH_ASSERT))
+    assert r is .Ok(v) && v.user_present && v.user_verified
+        && v.sign_count == 7 && !v.has_attested_credential_data
+    // Reserved flag bit.
+    let reserved = wa_hex(WA_AUTH_ASSERT)
+    reserved[32] = 0x1f
+    assert parse_authenticator_data(reserved) is .Err(_)
+    // Trailing byte.
+    let trailing = wa_hex(WA_AUTH_ASSERT)
+    trailing.push(0)
+    assert parse_authenticator_data(trailing) is .Err(_)
+    assert parse_authenticator_data(bytes_of("short")) is .Err(_)
+}
+
+// ---------- SAML fixtures ----------
+
+fn saml_sp() -> SamlSpConfig {
+    SamlSpConfig {
+        entity_id: "https://app.example.com/saml",
+        acs_url: "https://app.example.com/saml/acs",
+        name_id_format: "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+    }
+}
+
+fn saml_idp() -> SamlIdpConfig {
+    SamlIdpConfig {
+        entity_id: "https://idp.example.com/entity",
+        sso_url: "https://idp.example.com/sso",
+    }
+}
+
+fn saml_pending() -> SamlPendingRequest {
+    SamlPendingRequest {
+        request_id: "_req12345678",
+        relay_state: "relay-1",
+        expires_at: NOW + 600,
+    }
+}
+
+fn saml_response_xml(issuer: str, destination: str, in_response_to: str, audience: str, recipient: str, status: str, conditions_noa: str, with_signature: bool) -> str {
+    let signature = if with_signature {
+        "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo/></ds:Signature>"
+    } else { "" }
+    "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"${destination}\" InResponseTo=\"${in_response_to}\"><saml:Issuer>${issuer}</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"${status}\"/></samlp:Status><saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\"><saml:Issuer>${issuer}</saml:Issuer>${signature}<saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"${recipient}\" InResponseTo=\"${in_response_to}\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2029-12-31T23:55:00Z\" NotOnOrAfter=\"${conditions_noa}\"><saml:AudienceRestriction><saml:Audience>${audience}</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+}
+
+fn saml_good_xml() -> str {
+    saml_response_xml(
+        "https://idp.example.com/entity",
+        "https://app.example.com/saml/acs",
+        "_req12345678",
+        "https://app.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2030-01-01T00:10:00Z",
+        true)
+}
+
+test "iso8601 and base64" {
+    assert iso8601_utc_format(NOW) is .Ok(v) && v == "2030-01-01T00:00:00Z"
+    assert iso8601_parse("2030-01-01T00:00:00Z") is .Ok(v) && v == NOW
+    assert iso8601_parse("2030-01-01T07:00:00+07:00") is .Ok(v) && v == NOW
+    assert iso8601_parse("2030-01-01T00:00:00.500Z") is .Ok(v) && v == NOW
+    assert iso8601_parse("2029-02-29T00:00:00Z") is .Err(_)
+    assert iso8601_parse("2028-02-29T00:00:00Z") is .Ok(_)
+    assert iso8601_parse("2030-13-01T00:00:00Z") is .Err(_)
+    assert iso8601_parse("2030-01-01 00:00:00Z") is .Err(_)
+    assert b64_encode(bytes_of("hello?")) == "aGVsbG8/"
+    assert b64_decode("aGVsbG8/") is .Ok(v) && v.len() == 6
+    assert b64_encode(bytes_of("hi")) == "aGk="
+    assert b64_decode("aGk=") is .Ok(v) && v.len() == 2
+    assert b64_decode("aGk") is .Err(_)
+    assert b64_decode("aG l=") is .Err(_)
+    assert b64_decode("aGl=") is .Err(_)
+}
+
+test "saml authn request generation" {
+    let r = saml_begin_authn_request(saml_sp(), saml_idp(), ent(11),
+        NOW, 600, "relay-1", false, false)
+    assert r is .Ok(v) && v.id.starts_with("_") && v.expires_at == NOW + 600
+        && v.xml.contains("AssertionConsumerServiceURL=\"https://app.example.com/saml/acs\"")
+        && v.xml.contains("<saml:Issuer>https://app.example.com/saml</saml:Issuer>")
+        && v.xml.contains("IssueInstant=\"2030-01-01T00:00:00Z\"")
+        && v.post_form_html.contains("name=\"SAMLRequest\"")
+        && v.post_form_html.contains("name=\"RelayState\" value=\"relay-1\"")
+    let req = match r { .Ok(v) => v, .Err(_) => SamlAuthnRequest {
+        id: "", xml: "", post_form_html: "", relay_state: "", expires_at: 0 } }
+    let pending = saml_pending_from_request(req)
+    assert pending.request_id == req.id && pending.relay_state == "relay-1"
+    // The generated XML parses with this package's own XML parser.
+    assert xml_parse_document(req.xml) is .Ok(v) && v.local_name == "AuthnRequest"
+    assert saml_authn_request_xml(saml_sp(), saml_idp(), "9bad", NOW, false, false) is .Err(_)
+    assert saml_begin_authn_request(saml_sp(), saml_idp(), ent(11),
+        NOW, 600, "relay state that is far too long for the bindings limit of eighty bytes in total, surely..",
+        false, false) is .Err(_)
+}
+
+test "saml response structural parse" {
+    let r = parse_saml_response_unverified(saml_good_xml())
+    assert r is .Ok(v) && v.name_id == "user@example.com"
+        && v.issuer == "https://idp.example.com/entity"
+        && v.session_index == "sess-1"
+        && v.audiences.len() == 1
+        && v.attributes.len() == 2
+        && v.attributes[1].values.len() == 2
+        && v.assertion_signature_present
+        && !v.response_signature_present
+        && v.conditions_not_on_or_after == NOW + 600
+    let post = parse_saml_response_post_unverified(b64_encode(bytes_of(saml_good_xml())))
+    assert post is .Ok(v) && v.name_id == "user@example.com"
+    assert parse_saml_response_post_unverified("not base64!") is .Err(_)
+}
+
+test "saml verify fails closed" {
+    // Structurally perfect, signature element present: still refused
+    // without a pinned IdP key.
+    let r = verify_saml_response(saml_good_xml(), saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60)
+    assert r is .Err(m) && m.contains("verify_saml_response_signed")
+    // No signature element at all.
+    let unsigned = saml_response_xml(
+        "https://idp.example.com/entity", "https://app.example.com/saml/acs",
+        "_req12345678", "https://app.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2030-01-01T00:10:00Z", false)
+    assert verify_saml_response(unsigned, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("no signature")
+}
+
+test "saml profile checks" {
+    let wrong_issuer = saml_response_xml(
+        "https://evil.example.com/entity", "https://app.example.com/saml/acs",
+        "_req12345678", "https://app.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2030-01-01T00:10:00Z", true)
+    assert verify_saml_response(wrong_issuer, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("issuer")
+    let wrong_audience = saml_response_xml(
+        "https://idp.example.com/entity", "https://app.example.com/saml/acs",
+        "_req12345678", "https://other.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2030-01-01T00:10:00Z", true)
+    assert verify_saml_response(wrong_audience, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("audience")
+    let wrong_recipient = saml_response_xml(
+        "https://idp.example.com/entity", "https://app.example.com/saml/acs",
+        "_req12345678", "https://app.example.com/saml",
+        "https://evil.example.com/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2030-01-01T00:10:00Z", true)
+    assert verify_saml_response(wrong_recipient, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("Recipient")
+    let wrong_in_response = saml_response_xml(
+        "https://idp.example.com/entity", "https://app.example.com/saml/acs",
+        "_other99999", "https://app.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2030-01-01T00:10:00Z", true)
+    assert verify_saml_response(wrong_in_response, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("InResponseTo")
+    let expired = saml_response_xml(
+        "https://idp.example.com/entity", "https://app.example.com/saml/acs",
+        "_req12345678", "https://app.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2029-12-31T23:59:00Z", true)
+    assert verify_saml_response(expired, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 0) is .Err(_)
+    let failure_status = saml_response_xml(
+        "https://idp.example.com/entity", "https://app.example.com/saml/acs",
+        "_req12345678", "https://app.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Responder",
+        "2030-01-01T00:10:00Z", true)
+    assert verify_saml_response(failure_status, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("not Success")
+}
+
+test "xml parser strictness" {
+    assert xml_parse_document("<a x=\"1\" x=\"2\"/>") is .Err(_)
+    assert xml_parse_document("<a></b>") is .Err(_)
+    assert xml_parse_document("<!DOCTYPE a><a/>") is .Err(_)
+    assert xml_parse_document("<a>&xxe;</a>") is .Err(_)
+    assert xml_parse_document("<a><!-- c --></a>") is .Err(_)
+    assert xml_parse_document("<a/><b/>") is .Err(_)
+    let r = xml_parse_document("<?xml version=\"1.0\"?><a x=\"&quot;q&quot;\">t &amp; &#65;&#x42;</a>")
+    assert r is .Ok(v) && v.text == "t & AB"
+        && (xml_attr(v, "x") ?? "") == "\"q\""
+}
+
+// ---------- pure-Blood RSA / ECDSA / SHA-512 fixtures ----------
+// Keys and signatures generated with OpenSSL and pinned as hex:
+// RSA-2048 (e=65537), EC P-256/P-384/P-521. Message is "abc"
+// unless a test says otherwise.
+
+const RSA_N_HEX: str = "f53cdf02e2b504606727f0d7a0cff3b937382c9054fb98388f8a2fa90feacad901d48988ff06295aaafe78eb6ab0081c616b1145fc01b3a3b982ba5b6c2f39cf187bb318564ccfdb55dff12eabb289e103823450ed9f8a45374c9ffb6a074be2fe9489daa1c48801c38492cf8c088c3c83f87156fcafc7663e27879e3915997966100d6c1ed9dcfbe1834508921ae00fa89da64214aefd0bf1eff0af3e913a2fdc3fe0a0d96256c66421cdb48094dca0347c473a6953d9e8693c302b79e9c1824cd88ca2591dd0fd85bfeaf7581672c38e6dda3f509ea1ae53cf278c47b97a80a68aab84d5ef86458565a83b68e29de75fbc65a638b7aac4bb4675468675dca5"
+const P256_X_HEX: str = "f05a365d95be7f774457d7947f06ba40ec6643a89e043b4b0fa129cb76352e83"
+const P256_Y_HEX: str = "612ad4b9bd2f93d536079f7a404bc467a42695eb55456f7d289b749cab41de71"
+const P384_X_HEX: str = "55663159effed1396f8ad65bbb000d7f4f14cd631553ac4f6a130426400abe6da6fe01f2a9d775964a2fff419473be84"
+const P384_Y_HEX: str = "8bd499f2d278bd8a1eb25e636880864f750a8d0bed96c361a41d21664c0b58fba0f4d39d85bc1778d8cb9b55f600c828"
+const P521_X_HEX: str = "0092c5894f1637bb33755fa771ddbbc924c1350f51eac100ef773e52f65aca87d00a5514f36bb696e1711cc512b95216129863e76266fc3516c305f4760db9c55a39"
+const P521_Y_HEX: str = "00fbeb797338b27d1e092704032cee5e2ccc6fd178d769bd5ef7be702827fca1c275c5312cf7141e41a887abfdbde0910fdb0bccb66912c6e04185fff2bc5496f387"
+
+test "sha384 and sha512 fips vectors" {
+    assert hex_encode(sha384(bytes_of("abc"))) == "CB00753F45A35E8BB5A03D699AC65007272C32AB0EDED1631A8B605A43FF5BED8086072BA1E7CC2358BAECA134C825A7"
+    assert hex_encode(sha512(bytes_of("abc"))) == "DDAF35A193617ABACC417349AE20413112E6FA4E89A97EA20A9EEEE64B55D39A2192992A274FC1A836BA3C23A3FEEBBD454D4423643CE80E2A9AC94FA54CA49F"
+    assert hex_encode(sha512(bytes_of(""))) == "CF83E1357EEFB8BDF1542850D66D8007D620E4050B5715DC83F4A921D36CE9CE47D0D13C5D85F2B0FF8318D2877EEC2F63B931BD47417A81A538327AF927DA3E"
+    assert hash_digest("SHA-1", bytes_of("abc")).is_empty()
+}
+
+test "rsa pkcs1 v15 verify" {
+    let n = wa_hex(RSA_N_HEX)
+    let e = wa_hex("010001")
+    assert rsa_pkcs1_v15_verify(n, e, "SHA-256", bytes_of("abc"), wa_hex("c7fde4b54b78e487713218a59f66442c74c9fdb9cc1c29f6020e99b072a60d73c9142d5603db40a37974bf22e4391c0a5d4e78eae8d3cec34bc17682b3706dcef165375bce3a31d4bbd4aab4d98c922f7fbdccfbe4612607452e8de6f776527ced98fea8579476a496f644a1d4c972e66170b5862f849ee31180dadcaa1c7df2244e31a038e0a533823f666b86bda6a4d1afc9cedee389f6d9ed23aedb5f3cb1a8c32faa376d576db208a8343cf2ac97a94fe95cc14f4eab193343881cafa77acff2953b39c2626336f6f18da1baf48e6c40f8d2053bf5c2b3428684f40e5f59b40d085775b885eba013fb07b37748ac33649bf6a8cd5da4533daebf9dbc49bd"))
+    assert rsa_pkcs1_v15_verify(n, e, "SHA-384", bytes_of("abc"), wa_hex("0ea0ca8ad97997605dcefc65521282a2c02daf8016ea3f9083585929205d9eb3e390532b8ebb176ebf21e4e1558e6cc0a580e2b0549845e08f7922481f82411dc5e2654ddddb85730c88daa9d0a28dba79130aab9bb2ced3d34780c1f9c777f4947839a6aae3bd6b9314eec3dc290f436a84cc8c326e478f549fc64362bd40a3394e7fc3c4152ac5df04df5281da616cf6918c51b22960aaaeab45a52365fb8e45f83b54aee50923b2b71135ea1dbdb6a30e2515bdf406ab91cbd12ef95816fb0d6f251a3d41cb3d726ed6f41dd261f8566a2febeee5d1139d932f9a462396d8a5f1ca508d150ef696eadbee164900e7baa4ff43d98f73bd746376ed7ce83683"))
+    assert rsa_pkcs1_v15_verify(n, e, "SHA-512", bytes_of("abc"), wa_hex("9c6241bbfe2fd260be27a504487e6d18ccde62174134b04adcb9fe82d6b7b7a06e73fd58a531d4614b6af1df8d1c0f7968e33adaea460a4642bd6cdb872eed9f6883c86452388f3a1615b1323f7dd06c7f09f4a48c7d7a3d463e7c907093197c5d3b7b70a60bdb075c9900e1411222d0926e58ab3571f80b970dea5d4e8d8744eacb65d04465f9caf3d79b06d91422043df4975bed9c25172c0e8ee4accab430fa589ae27f51ea5f0b1641456faff278721e4462b0d22e3339a18503f555a16a73d802a98b32190f4229f63eade7afc3fd2b64f6ecba381f9c8b4ad2005dae9d7b61017dce912b64d7a0cd6ccfca722c5cf9129816c6ee6d3c9a1677553df696"))
+    // Wrong message, wrong hash alg, tampered signature.
+    assert !rsa_pkcs1_v15_verify(n, e, "SHA-256", bytes_of("abd"), wa_hex("c7fde4b54b78e487713218a59f66442c74c9fdb9cc1c29f6020e99b072a60d73c9142d5603db40a37974bf22e4391c0a5d4e78eae8d3cec34bc17682b3706dcef165375bce3a31d4bbd4aab4d98c922f7fbdccfbe4612607452e8de6f776527ced98fea8579476a496f644a1d4c972e66170b5862f849ee31180dadcaa1c7df2244e31a038e0a533823f666b86bda6a4d1afc9cedee389f6d9ed23aedb5f3cb1a8c32faa376d576db208a8343cf2ac97a94fe95cc14f4eab193343881cafa77acff2953b39c2626336f6f18da1baf48e6c40f8d2053bf5c2b3428684f40e5f59b40d085775b885eba013fb07b37748ac33649bf6a8cd5da4533daebf9dbc49bd"))
+    assert !rsa_pkcs1_v15_verify(n, e, "SHA-384", bytes_of("abc"), wa_hex("c7fde4b54b78e487713218a59f66442c74c9fdb9cc1c29f6020e99b072a60d73c9142d5603db40a37974bf22e4391c0a5d4e78eae8d3cec34bc17682b3706dcef165375bce3a31d4bbd4aab4d98c922f7fbdccfbe4612607452e8de6f776527ced98fea8579476a496f644a1d4c972e66170b5862f849ee31180dadcaa1c7df2244e31a038e0a533823f666b86bda6a4d1afc9cedee389f6d9ed23aedb5f3cb1a8c32faa376d576db208a8343cf2ac97a94fe95cc14f4eab193343881cafa77acff2953b39c2626336f6f18da1baf48e6c40f8d2053bf5c2b3428684f40e5f59b40d085775b885eba013fb07b37748ac33649bf6a8cd5da4533daebf9dbc49bd"))
+    let bad = wa_hex("c7fde4b54b78e487713218a59f66442c74c9fdb9cc1c29f6020e99b072a60d73c9142d5603db40a37974bf22e4391c0a5d4e78eae8d3cec34bc17682b3706dcef165375bce3a31d4bbd4aab4d98c922f7fbdccfbe4612607452e8de6f776527ced98fea8579476a496f644a1d4c972e66170b5862f849ee31180dadcaa1c7df2244e31a038e0a533823f666b86bda6a4d1afc9cedee389f6d9ed23aedb5f3cb1a8c32faa376d576db208a8343cf2ac97a94fe95cc14f4eab193343881cafa77acff2953b39c2626336f6f18da1baf48e6c40f8d2053bf5c2b3428684f40e5f59b40d085775b885eba013fb07b37748ac33649bf6a8cd5da4533daebf9dbc49bd")
+    bad[255] = bad[255] ^ 1
+    assert !rsa_pkcs1_v15_verify(n, e, "SHA-256", bytes_of("abc"), bad)
+    // Short modulus, even exponent, short signature all refused.
+    assert !rsa_pkcs1_v15_verify(wa_hex("f53cdf02e2b504606727f0d7a0cff3b937382c9054fb98388f8a2fa90feacad901d48988ff06295aaafe78eb6ab0081c616b1145fc01b3a3b982ba5b6c2f39cf187bb318564ccfdb55dff12eabb289e103823450ed9f8a45374c9ffb6a074be2fe9489daa1c48801c38492cf8c088c3c83f87156fcafc7663e27879e39159979"), e, "SHA-256", bytes_of("abc"), wa_hex("c7fde4b54b78e487713218a59f66442c74c9fdb9cc1c29f6020e99b072a60d73c9142d5603db40a37974bf22e4391c0a5d4e78eae8d3cec34bc17682b3706dcef165375bce3a31d4bbd4aab4d98c922f7fbdccfbe4612607452e8de6f776527ced98fea8579476a496f644a1d4c972e66170b5862f849ee31180dadcaa1c7df2244e31a038e0a533823f666b86bda6a4d1afc9cedee389f6d9ed23aedb5f3cb1a8c32faa376d576db208a8343cf2ac97a94fe95cc14f4eab193343881cafa77acff2953b39c2626336f6f18da1baf48e6c40f8d2053bf5c2b3428684f40e5f59b40d085775b885eba013fb07b37748ac33649bf6a8cd5da4533daebf9dbc49bd"))
+    assert !rsa_pkcs1_v15_verify(n, wa_hex("010002"), "SHA-256", bytes_of("abc"), wa_hex("c7fde4b54b78e487713218a59f66442c74c9fdb9cc1c29f6020e99b072a60d73c9142d5603db40a37974bf22e4391c0a5d4e78eae8d3cec34bc17682b3706dcef165375bce3a31d4bbd4aab4d98c922f7fbdccfbe4612607452e8de6f776527ced98fea8579476a496f644a1d4c972e66170b5862f849ee31180dadcaa1c7df2244e31a038e0a533823f666b86bda6a4d1afc9cedee389f6d9ed23aedb5f3cb1a8c32faa376d576db208a8343cf2ac97a94fe95cc14f4eab193343881cafa77acff2953b39c2626336f6f18da1baf48e6c40f8d2053bf5c2b3428684f40e5f59b40d085775b885eba013fb07b37748ac33649bf6a8cd5da4533daebf9dbc49bd"))
+    assert !rsa_pkcs1_v15_verify(n, e, "SHA-256", bytes_of("abc"), wa_hex("00"))
+}
+
+test "ecdsa verify p256 p384 p521" {
+    let sig256_r = ecdsa_der_to_raw(wa_hex("30440220625d3c0ac9f029601d6d50a6f4a5430b2ec18c8372499833db6b46edf0e5622402201e019c57794038789dac3936f9e28dba161cf031cbb407219c3c54df89b37539"), 32)
+    assert sig256_r is .Ok(v) && v.len() == 64
+    let sig256 = match sig256_r { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    assert ecdsa_verify("P-256", wa_hex(P256_X_HEX), wa_hex(P256_Y_HEX), "SHA-256", bytes_of("abc"), sig256)
+    assert !ecdsa_verify("P-256", wa_hex(P256_X_HEX), wa_hex(P256_Y_HEX), "SHA-256", bytes_of("abd"), sig256)
+    let bad = sig256.clone()
+    bad[63] = bad[63] ^ 1
+    assert !ecdsa_verify("P-256", wa_hex(P256_X_HEX), wa_hex(P256_Y_HEX), "SHA-256", bytes_of("abc"), bad)
+    // Off-curve public point (y flipped) and zero r refused.
+    let bad_y = wa_hex(P256_Y_HEX)
+    bad_y[31] = bad_y[31] ^ 1
+    assert !ecdsa_verify("P-256", wa_hex(P256_X_HEX), bad_y, "SHA-256", bytes_of("abc"), sig256)
+    let zero_r = sig256.clone()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        zero_r[i] = 0
+        i = i + 1
+    }
+    assert !ecdsa_verify("P-256", wa_hex(P256_X_HEX), wa_hex(P256_Y_HEX), "SHA-256", bytes_of("abc"), zero_r)
+    let sig384 = match ecdsa_der_to_raw(wa_hex("3065023100bfd0c1b72f9074003c5e287bf326ea6c2d6021217ca4b414c110ac56459e5a690269732f5aae38541285c4e4af3fa4d702300c050bb5df3c8ea9b7fbcd7c5d3206c6b052a0a9efad70e1d480a9e5680990cf703de7508ba65935d6188d39f800e552"), 48) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    assert ecdsa_verify("P-384", wa_hex(P384_X_HEX), wa_hex(P384_Y_HEX), "SHA-384", bytes_of("abc"), sig384)
+    assert !ecdsa_verify("P-384", wa_hex(P384_X_HEX), wa_hex(P384_Y_HEX), "SHA-384", bytes_of("abd"), sig384)
+    let sig521 = match ecdsa_der_to_raw(wa_hex("308188024201bcafbfd7e9a3d6309d99d47c53b295b4cc4ec782937895953f13655006740b9d5db8a452dc50ce5101bdbc543b56360a8b050ee004bb9e00ba092c38a02945271d024201c8c11b41760a4108f34888a31877bab1840d926c564f8df73f3de09c3b3720362ef48e17704ef82008bbdac7bd872fc90c5aa384a531ef552f9ad0dea616c612c4"), 66) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    assert sig521.len() == 132
+    assert ecdsa_verify("P-521", wa_hex(P521_X_HEX), wa_hex(P521_Y_HEX), "SHA-512", bytes_of("abc"), sig521)
+    assert !ecdsa_verify("P-521", wa_hex(P521_X_HEX), wa_hex(P521_Y_HEX), "SHA-512", bytes_of("abd"), sig521)
+    assert !ecdsa_verify("P-224", wa_hex(P256_X_HEX), wa_hex(P256_Y_HEX), "SHA-256", bytes_of("abc"), sig256)
+}
+
+test "ecdsa der strictness" {
+    assert ecdsa_der_to_raw(wa_hex("3006020101020102"), 32) is .Ok(v) && v.len() == 64 && v[31] == 1 && v[63] == 2
+    assert ecdsa_der_to_raw(wa_hex("300702020001020102"), 32) is .Err(_)
+    assert ecdsa_der_to_raw(wa_hex("3006020181020102"), 32) is .Err(_)
+    assert ecdsa_der_to_raw(wa_hex("300602010102010200"), 32) is .Err(_)
+    assert ecdsa_der_to_raw(wa_hex("3106020101020102"), 32) is .Err(_)
+}
+
+// ---------- RS256 / ES256 ID tokens and JWKS ----------
+
+const JWT_RS256: str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InJzYS0xIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLmNvbSIsInN1YiI6InVzZXItMSIsImF1ZCI6ImNpZCIsImV4cCI6MTg5MzQ1OTYwMCwiaWF0IjoxODkzNDU1OTkwLCJub25jZSI6Im5vbmNlLXZhbHVlLTAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5IiwiZW1haWwiOiJhQGV4YW1wbGUuY29tIn0.8-BhHz69A1jLVEBh3Q3b2ZfP_Mz_TvLpxpu6Begxnuu1qRaSSOL0TB_3CRUrRxnFFDrmPNg1PuSFcoyXKU4d3MWeQVaVDOvyvE8Q9H_WD3ak5I2Tn4SmwCq5hW0B2TOQhetG42cxFfYCMJMKNoM2zpD0b1fAxZk_lC0RwUCh3k582ZPMtUcTWP8ZKGVSEZBh60jMYzFXAQ1UWZK5z0EG0ulyYs0wE63zrbplzfU7Jbjhj2j3wP0jdbJi5LZX5a1txmStRUgf7rrb5mlWHnQLZAM5XwMRBSLE_MIEZo8WR-9Nr1ab4jshcORw5bsGZmRYwrqCDxQyFhsZvq-YIQ3STA"
+const JWT_ES256: str = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImVjLTEifQ.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLmNvbSIsInN1YiI6InVzZXItMSIsImF1ZCI6ImNpZCIsImV4cCI6MTg5MzQ1OTYwMCwiaWF0IjoxODkzNDU1OTkwLCJub25jZSI6Im5vbmNlLXZhbHVlLTAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5IiwiZW1haWwiOiJhQGV4YW1wbGUuY29tIn0.tTJeubFJZAdCYo9Z8dOwI1qE4eAyZiMCkkhMRXqNZWW1yeM-jyGZj1rmpFNOk87fpqHnp1C0IY9XHfuMKUlC9Q"
+const JWT_ES384: str = "eyJhbGciOiJFUzM4NCIsInR5cCI6IkpXVCIsImtpZCI6ImVjMzg0LTEifQ.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLmNvbSIsInN1YiI6InVzZXItMSIsImF1ZCI6ImNpZCIsImV4cCI6MTg5MzQ1OTYwMCwiaWF0IjoxODkzNDU1OTkwLCJub25jZSI6Im5vbmNlLXZhbHVlLTAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5IiwiZW1haWwiOiJhQGV4YW1wbGUuY29tIn0.BODBbSdz2raU9qK61sTTSa6ovPZXB3QhT96CnXdRzAQUQeVCghQWiTgD-usLdoLEvHqfYWUfwJ_7Mfe5zRcTFSbPvnL66R0SdhLVkUfU97GuK69Znwgrozy1o4j8EtYB"
+const JWT_RS512: str = "eyJhbGciOiJSUzUxMiIsInR5cCI6IkpXVCIsImtpZCI6InJzYS0xIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlLmNvbSIsInN1YiI6InVzZXItMSIsImF1ZCI6ImNpZCIsImV4cCI6MTg5MzQ1OTYwMCwiaWF0IjoxODkzNDU1OTkwLCJub25jZSI6Im5vbmNlLXZhbHVlLTAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5IiwiZW1haWwiOiJhQGV4YW1wbGUuY29tIn0.HVK56KoqzOOm-5JtqNIXo0oHhJSl15_VMolBbHXGlCDTErwHhtNiugSFB6gtDDqIGseauN1Nhp7-qm7yII--rnzqGeuitz7FdksK-YaMc85PfssMTtp0f_dav7K4jC5dlJv2biueTf0WaOEs_AVwXXd44hYcUdah1ubQfeb2g629QbZBXt8xKMVJiFfPGDepcLqkSav8YAmideKJAKbxcvjXcd8HiKOz-gSfq94WV1tBBBoCIj3Twgc7jAfE6zyfWaVTMoe8bzVPRxST0hTolJnahud2NiZpCAJ7gKjc2mPm4yeAs4GnV9R8NFTtmrTKGGJfHgQGyS4n0be0kXSjMw"
+
+test "rs256 and es256 id tokens verify" {
+    let n = wa_hex(RSA_N_HEX)
+    let e = wa_hex("010001")
+    let r = verify_id_token_rs256(JWT_RS256, n, e, ISSUER, "cid", NONCE, NOW, 60)
+    assert r is .Ok(v) && v.sub == "user-1"
+    assert verify_id_token_rs256(JWT_RS256, n, wa_hex("03"), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    assert verify_id_token_rs256(JWT_ES256, n, e, ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    assert verify_id_token_hs256(JWT_RS256, secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    let es = verify_id_token_es256(JWT_ES256, wa_hex(P256_X_HEX), wa_hex(P256_Y_HEX), ISSUER, "cid", NONCE, NOW, 60)
+    assert es is .Ok(v) && v.sub == "user-1"
+    assert verify_id_token_es256(JWT_ES256, wa_hex(P256_X_HEX), wa_hex(P256_X_HEX), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    assert verify_id_token_es256(JWT_RS256, wa_hex(P256_X_HEX), wa_hex(P256_Y_HEX), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    // Tampered payload segment.
+    let parts = JWT_RS256.split(".")
+    let tampered = "${parts[0]}.${b64url_encode(bytes_of(payload(NOW + 7200, NOW - 10)))}.${parts[2]}"
+    assert verify_id_token_rs256(tampered, n, e, ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+}
+
+test "jwks rs256 es256 es384 rs512" {
+    let jwks = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"rsa-1\",\"use\":\"sig\",\"n\":\"9TzfAuK1BGBnJ_DXoM_zuTc4LJBU-5g4j4ovqQ_qytkB1ImI_wYpWqr-eOtqsAgcYWsRRfwBs6O5grpbbC85zxh7sxhWTM_bVd_xLquyieEDgjRQ7Z-KRTdMn_tqB0vi_pSJ2qHEiAHDhJLPjAiMPIP4cVb8r8dmPieHnjkVmXlmEA1sHtnc--GDRQiSGuAPqJ2mQhSu_Qvx7_CvPpE6L9w_4KDZYlbGZCHNtICU3KA0fEc6aVPZ6Gk8MCt56cGCTNiMolkd0P2Fv-r3WBZyw45t2j9QnqGuU88njEe5eoCmiquE1e-GRYVlqDto4p3nX7xlpji3qsS7RnVGhnXcpQ\",\"e\":\"AQAB\"},{\"kty\":\"EC\",\"kid\":\"ec-1\",\"use\":\"sig\",\"crv\":\"P-256\",\"x\":\"8Fo2XZW-f3dEV9eUfwa6QOxmQ6ieBDtLD6Epy3Y1LoM\",\"y\":\"YSrUub0vk9U2B596QEvEZ6QmletVRW99KJt0nKtB3nE\"},{\"kty\":\"EC\",\"kid\":\"ec384-1\",\"use\":\"sig\",\"crv\":\"P-384\",\"x\":\"VWYxWe_-0TlvitZbuwANf08UzWMVU6xPahMEJkAKvm2m_gHyqdd1lkov_0GUc76E\",\"y\":\"i9SZ8tJ4vYoesl5jaICGT3UKjQvtlsNhpB0hZkwLWPug9NOdhbwXeNjLm1X2AMgo\"}]}"
+    let keys_r = parse_jwks(jwks)
+    assert keys_r is .Ok(v) && v.len() == 3 && v[0].n.len() > 300 && v[1].y.len() > 40
+    let keys = match keys_r { .Ok(v) => v, .Err(_) => Vec.new<Jwk>() }
+    assert verify_id_token_jwks(JWT_RS256, keys, ISSUER, "cid", NONCE, NOW, 60) is .Ok(_)
+    assert verify_id_token_jwks(JWT_RS512, keys, ISSUER, "cid", NONCE, NOW, 60) is .Ok(_)
+    assert verify_id_token_jwks(JWT_ES256, keys, ISSUER, "cid", NONCE, NOW, 60) is .Ok(_)
+    assert verify_id_token_jwks(JWT_ES384, keys, ISSUER, "cid", NONCE, NOW, 60) is .Ok(_)
+    // Key-type confusion: ES256 token naming the RSA kid, and the
+    // reverse, must fail on key type, never fall through.
+    let es_parts = JWT_ES256.split(".")
+    let confused_header = b64url_encode(bytes_of("{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"rsa-1\"}"))
+    assert verify_id_token_jwks("${confused_header}.${es_parts[1]}.${es_parts[2]}", keys, ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+    let rs_parts = JWT_RS256.split(".")
+    let confused2 = b64url_encode(bytes_of("{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"ec-1\"}"))
+    assert verify_id_token_jwks("${confused2}.${rs_parts[1]}.${rs_parts[2]}", keys, ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
+}
+
+// ---------- WebAuthn ES256 / RS256 ----------
+
+const WA_COSE_ES256_REAL: str = "a5010203262001215820f05a365d95be7f774457d7947f06ba40ec6643a89e043b4b0fa129cb76352e83225820612ad4b9bd2f93d536079f7a404bc467a42695eb55456f7d289b749cab41de71"
+const WA_ATT_NONE_ES256: str = "a363666d74646e6f6e656761747453746d74a06861757468446174615894a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d00000000000000000000000000000000000000000010101112131415161718191a1b1c1d1e1fa5010203262001215820f05a365d95be7f774457d7947f06ba40ec6643a89e043b4b0fa129cb76352e83225820612ad4b9bd2f93d536079f7a404bc467a42695eb55456f7d289b749cab41de71"
+const WA_ATT_PACKED_ES256: str = "a363666d74667061636b65646761747453746d74a263616c6726637369675848304602210096a48e7610a4738c156718248bfb17eeed45c2411c0897d7313f421f29ef680d022100850ee3d68c6f725461f33570804633b3857050b6419b569a683a22f462c2ee826861757468446174615894a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d00000000000000000000000000000000000000000010101112131415161718191a1b1c1d1e1fa5010203262001215820f05a365d95be7f774457d7947f06ba40ec6643a89e043b4b0fa129cb76352e83225820612ad4b9bd2f93d536079f7a404bc467a42695eb55456f7d289b749cab41de71"
+const WA_ASSERT_SIG_ES256: str = "3045022008458034da604811765f42f7cc4938140897ed82c5b7db58c597eca377ac729f02210088817313f1d216ce5251c9a28ad9ba72978b731ea73f04a89384a24dba0be4f6"
+const WA_COSE_RS256: str = "a401030339010020590100f53cdf02e2b504606727f0d7a0cff3b937382c9054fb98388f8a2fa90feacad901d48988ff06295aaafe78eb6ab0081c616b1145fc01b3a3b982ba5b6c2f39cf187bb318564ccfdb55dff12eabb289e103823450ed9f8a45374c9ffb6a074be2fe9489daa1c48801c38492cf8c088c3c83f87156fcafc7663e27879e3915997966100d6c1ed9dcfbe1834508921ae00fa89da64214aefd0bf1eff0af3e913a2fdc3fe0a0d96256c66421cdb48094dca0347c473a6953d9e8693c302b79e9c1824cd88ca2591dd0fd85bfeaf7581672c38e6dda3f509ea1ae53cf278c47b97a80a68aab84d5ef86458565a83b68e29de75fbc65a638b7aac4bb4675468675dca52143010001"
+const WA_ATT_NONE_RS256: str = "a363666d74646e6f6e656761747453746d74a0686175746844617461590157a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d00000000000000000000000000000000000000000010101112131415161718191a1b1c1d1e1fa401030339010020590100f53cdf02e2b504606727f0d7a0cff3b937382c9054fb98388f8a2fa90feacad901d48988ff06295aaafe78eb6ab0081c616b1145fc01b3a3b982ba5b6c2f39cf187bb318564ccfdb55dff12eabb289e103823450ed9f8a45374c9ffb6a074be2fe9489daa1c48801c38492cf8c088c3c83f87156fcafc7663e27879e3915997966100d6c1ed9dcfbe1834508921ae00fa89da64214aefd0bf1eff0af3e913a2fdc3fe0a0d96256c66421cdb48094dca0347c473a6953d9e8693c302b79e9c1824cd88ca2591dd0fd85bfeaf7581672c38e6dda3f509ea1ae53cf278c47b97a80a68aab84d5ef86458565a83b68e29de75fbc65a638b7aac4bb4675468675dca52143010001"
+const WA_ATT_PACKED_RS256: str = "a363666d74667061636b65646761747453746d74a263616c673901006373696759010039f662ffcff42c15a0401d810735bec6f49f27b9ce9b8b261592910af22e5932c4daadbad0888c73b59972f134a9da8628bb849919541bd2e631963017804e9f6400516ea32df657edc3a94e14e26cb167a7dc57e26ba13cccd7d2ffbb08ffd1cbdf894d6ace02a8e9a5f1c14093e0c3f4562bb8dc0f5b5c14eaf0a8c2cac12b9d21aca58b52b68bc7865dad95d1c4d46bc42a56cea4aae79ff9c36a9fa71d49c467a36146a3cca6f98bea55cd41300521a27b0334f1582cd814e38510e882ce27ee3bce1002f674bc5b9b790d3704044b21379b6d6690c07426e1022d5cc413158f683814c3fc2e6e95c19f4d8f64d8e0e089703715dad340ca8f01db7d1a8c686175746844617461590157a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d00000000000000000000000000000000000000000010101112131415161718191a1b1c1d1e1fa401030339010020590100f53cdf02e2b504606727f0d7a0cff3b937382c9054fb98388f8a2fa90feacad901d48988ff06295aaafe78eb6ab0081c616b1145fc01b3a3b982ba5b6c2f39cf187bb318564ccfdb55dff12eabb289e103823450ed9f8a45374c9ffb6a074be2fe9489daa1c48801c38492cf8c088c3c83f87156fcafc7663e27879e3915997966100d6c1ed9dcfbe1834508921ae00fa89da64214aefd0bf1eff0af3e913a2fdc3fe0a0d96256c66421cdb48094dca0347c473a6953d9e8693c302b79e9c1824cd88ca2591dd0fd85bfeaf7581672c38e6dda3f509ea1ae53cf278c47b97a80a68aab84d5ef86458565a83b68e29de75fbc65a638b7aac4bb4675468675dca52143010001"
+const WA_ASSERT_SIG_RS256: str = "7773346c2a002db783bd8fe60bcecafa2791b6b8674db2923f85f704c164d97e1879a3cc7401fec0047f83f9efc03983f9826725d2064d475c567c9d73df37e652c5ca418cd384641840b55aee09452016e2e807a1311a4117c4bd80f97caeccbbaf8e1a95074b0f307910712b4e3f724f6f302c2dcad21717bf11e5a8cbf8c88bd418a1902e1a194ac917c3a2b856b1b4310028646c8c27bdbc0933142bf913ebb8ed45d6b1aeb85fa9db31e8bc8e60a9b78efc5d67bbe2f3a0f99463958493537e91ed23c7b84af4220dbf812692c724f282ee0623ed9825042596cb5641134dbc90c86d861ab6d6cfc1b86130e255fb81a268ee971f00f1cc5dc1c0d620f5"
+
+fn wa_stored_cose(cose_hex: str) -> StoredCredential {
+    StoredCredential {
+        credential_id: wa_cred_id(),
+        public_key_cose: wa_hex(cose_hex),
+        sign_count: 0,
+        user_handle: bytes_of("user-42"),
+    }
+}
+
+test "webauthn es256 registration and authentication" {
+    let none_r = verify_webauthn_registration(wa_ceremony(),
+        bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_NONE_ES256), NOW + 10, ["none", "packed"])
+    assert none_r is .Ok(v) && v.cose_key.alg == -7 && !v.attestation_verified
+    let packed_r = verify_webauthn_registration(wa_ceremony(),
+        bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_PACKED_ES256), NOW + 10, ["packed"])
+    assert packed_r is .Ok(v) && v.attestation_verified
+    let tampered = wa_hex(WA_ATT_PACKED_ES256)
+    tampered[90] = tampered[90] ^ 1
+    assert verify_webauthn_registration(wa_ceremony(),
+        bytes_of(WA_CLIENT_CREATE), tampered, NOW + 10, ["packed"]) is .Err(_)
+    let auth_r = verify_webauthn_authentication(wa_ceremony(),
+        wa_stored_cose(WA_COSE_ES256_REAL), wa_cred_id(),
+        bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_ASSERT_SIG_ES256), bytes_of("user-42"), NOW + 10)
+    assert auth_r is .Ok(v) && v.new_sign_count == 7
+    let bad_sig = wa_hex(WA_ASSERT_SIG_ES256)
+    bad_sig[bad_sig.len() - 1] = bad_sig[bad_sig.len() - 1] ^ 1
+    assert verify_webauthn_authentication(wa_ceremony(),
+        wa_stored_cose(WA_COSE_ES256_REAL), wa_cred_id(),
+        bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        bad_sig, bytes_of("user-42"), NOW + 10) is .Err(_)
+    // Registration options advertise the verifiable algs.
+    let reg = webauthn_registration_options_json(wa_ceremony(), "Example",
+        bytes_of("user-42"), "user@example.com", "User", 60000,
+        Vec.new<Vec<u8>>(), "none")
+    assert reg is .Ok(v) && v.contains("\"alg\":-7") && v.contains("\"alg\":-257")
+}
+
+test "webauthn rs256 registration and authentication" {
+    let none_r = verify_webauthn_registration(wa_ceremony(),
+        bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_NONE_RS256), NOW + 10, ["none", "packed"])
+    assert none_r is .Ok(v) && v.cose_key.alg == -257 && v.cose_key.n.len() == 256
+    let packed_r = verify_webauthn_registration(wa_ceremony(),
+        bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_PACKED_RS256), NOW + 10, ["packed"])
+    assert packed_r is .Ok(v) && v.attestation_verified
+    let auth_r = verify_webauthn_authentication(wa_ceremony(),
+        wa_stored_cose(WA_COSE_RS256), wa_cred_id(),
+        bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_ASSERT_SIG_RS256), bytes_of("user-42"), NOW + 10)
+    assert auth_r is .Ok(v) && v.new_sign_count == 7
+    let bad_sig = wa_hex(WA_ASSERT_SIG_RS256)
+    bad_sig[200] = bad_sig[200] ^ 1
+    assert verify_webauthn_authentication(wa_ceremony(),
+        wa_stored_cose(WA_COSE_RS256), wa_cred_id(),
+        bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        bad_sig, bytes_of("user-42"), NOW + 10) is .Err(_)
+}
+
+// ---------- SAML signed responses ----------
+
+const SAML_DOC_ASSERT_RSA: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_req12345678\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:Assertion ID=\"_assert1\" IssueInstant=\"2030-01-01T00:00:00Z\" Version=\"2.0\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>9pCHr8jj5COAnfjSYHdxhYrzod1xw2DHgMVG/f90UaU=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>RkNICr5Ps3JTP0+W9CxZdw5h6LHqTU6D6zuZ9Ap5vVTlK5I672TAPUyxQDNzOvZIob2SLdBw7CT02NyqVKMMtJJOeli2n+ikw64E1rgtyLVAKhCSYqnuNLdgC5Fi8+OqCUDS7xrd+83dlTOG85m/UN5pFaZI4PVzLnqG2ZFIN8uBZs42MKZ4V/fFJ4PqOp8zWoqcb5OozbKDgd9XlJtHjAsmjp7a27U9nY3FRarVQismIGk9YjwzAGmYE1ZXRX8LXNDKb9DwjM+dKgWqfbFDbFBKJn/rwgCxSWen2Efa5RshhmZWmoSNcqRcERyhnC/PoTgZ8sqBdMmKKgMEbByExQ==</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData InResponseTo=\"_req12345678\" NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"https://app.example.com/saml/acs\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2029-12-31T23:55:00Z\" NotOnOrAfter=\"2030-01-01T00:10:00Z\"><saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+const SAML_DOC_ASSERT_EC: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_req12345678\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:Assertion ID=\"_assert1\" IssueInstant=\"2030-01-01T00:00:00Z\" Version=\"2.0\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>9pCHr8jj5COAnfjSYHdxhYrzod1xw2DHgMVG/f90UaU=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>W2eDUHa4IJi3XzRBNLgxFfxwlJu2KtAk7zfEZtMA1e15p7XOKX259dkS7tzVbmnwPndE4vHuqIBRjm276uKUvw==</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData InResponseTo=\"_req12345678\" NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"https://app.example.com/saml/acs\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2029-12-31T23:55:00Z\" NotOnOrAfter=\"2030-01-01T00:10:00Z\"><saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+const SAML_DOC_RESP_RSA: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_req12345678\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_resp1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>Z3A9tqJHUPvPyTdUvxqpxoWKp8KtKS5iK+xnzrnbuJY=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>5uhqifxPqvRXnQwifK4Nh4IZ71GhurCmwrYuld4RwCoElONsGlHx1B/9dAtrYUt9PhYw2FKR1XL8J3P7bO6Z10yMWnTrhPngscawkldAYugDnFLQr0XZaCmbEobzivQe5ZhyB0vYKwVcziHhBLoplYX1DKPpm3kJZ4RHu5zAltK8urwliDaXGE5+Dz3nU6pDJoFRk+DvbrrnQ6gFeqnH/XHDwJ2YH0EHKOGZMoBlaMRDicYGHV0V/+VThZealZo+SPiRyZfo4+Gu8oTl9IhW3+GIkZt9/OGPQhwf0/KMh5OIJxb6Q0S5H7aCl8Qe7fPppxyGC1UPqwQd/zgDTrlTcg==</ds:SignatureValue></ds:Signature><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:Assertion ID=\"_assert1\" IssueInstant=\"2030-01-01T00:00:00Z\" Version=\"2.0\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData InResponseTo=\"_req12345678\" NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"https://app.example.com/saml/acs\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2029-12-31T23:55:00Z\" NotOnOrAfter=\"2030-01-01T00:10:00Z\"><saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+
+test "saml assertion-signed rsa verifies" {
+    let key = saml_idp_key_rsa(wa_hex(RSA_N_HEX), wa_hex("010001"))
+    let r = verify_saml_response_signed(SAML_DOC_ASSERT_RSA, saml_sp(), saml_idp(), key, saml_pending(), NOW + 60, 60)
+    assert r is .Ok(v) && v.name_id == "user@example.com" && v.assertion_signature_present
+    // POST binding form.
+    let post = verify_saml_response_post_signed(b64_encode(bytes_of(SAML_DOC_ASSERT_RSA)), saml_sp(), saml_idp(), key, saml_pending(), NOW + 60, 60)
+    assert post is .Ok(_)
+    // Tampered NameID breaks the reference digest.
+    let tampered = SAML_DOC_ASSERT_RSA.replace("user@example.com</saml:NameID>", "admin@example.com</saml:NameID>")
+    assert verify_saml_response_signed(tampered, saml_sp(), saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("digest")
+    // Wrong pinned key (exponent 3) fails signature verification.
+    let wrong_key = saml_idp_key_rsa(wa_hex(RSA_N_HEX), wa_hex("03"))
+    assert verify_saml_response_signed(SAML_DOC_ASSERT_RSA, saml_sp(), saml_idp(), wrong_key, saml_pending(), NOW + 60, 60) is .Err(_)
+    // EC key against an RSA signature is refused on method match.
+    let ec_key = saml_idp_key_ec("P-256", wa_hex(P256_X_HEX), wa_hex(P256_Y_HEX))
+    assert verify_saml_response_signed(SAML_DOC_ASSERT_RSA, saml_sp(), saml_idp(), ec_key, saml_pending(), NOW + 60, 60) is .Err(_)
+}
+
+test "saml response-signed and ecdsa assertion verify" {
+    let rsa_key = saml_idp_key_rsa(wa_hex(RSA_N_HEX), wa_hex("010001"))
+    let r = verify_saml_response_signed(SAML_DOC_RESP_RSA, saml_sp(), saml_idp(), rsa_key, saml_pending(), NOW + 60, 60)
+    assert r is .Ok(v) && v.response_signature_present && !v.assertion_signature_present
+    let tampered = SAML_DOC_RESP_RSA.replace("admins", "root")
+    assert verify_saml_response_signed(tampered, saml_sp(), saml_idp(), rsa_key, saml_pending(), NOW + 60, 60) is .Err(_)
+    let ec_key = saml_idp_key_ec("P-256", wa_hex(P256_X_HEX), wa_hex(P256_Y_HEX))
+    let ec_r = verify_saml_response_signed(SAML_DOC_ASSERT_EC, saml_sp(), saml_idp(), ec_key, saml_pending(), NOW + 60, 60)
+    assert ec_r is .Ok(v) && v.name_id == "user@example.com"
+    let ec_tampered = SAML_DOC_ASSERT_EC.replace("sess-1", "sess-2")
+    assert verify_saml_response_signed(ec_tampered, saml_sp(), saml_idp(), ec_key, saml_pending(), NOW + 60, 60) is .Err(_)
+}
+
+test "saml signature wrapping and namespace refusals" {
+    let key = saml_idp_key_rsa(wa_hex(RSA_N_HEX), wa_hex("010001"))
+    // Unsigned structural fixture: no valid signature to verify.
+    assert verify_saml_response_signed(saml_good_xml(), saml_sp(), saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(_)
+    // Assertion in the wrong namespace is refused even though the
+    // local names all match.
+    let wrong_ns = SAML_DOC_ASSERT_RSA.replace(
+        "xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"",
+        "xmlns:saml=\"urn:example:evil\"")
+    assert verify_saml_response_signed(wrong_ns, saml_sp(), saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(_)
+    // A second Signature smuggled into an attribute value element
+    // (wrapping shape) is refused by position.
+    let wrapped = SAML_DOC_ASSERT_RSA.replace(
+        "<saml:AttributeValue>admins</saml:AttributeValue>",
+        "<saml:AttributeValue><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"/></saml:AttributeValue>")
+    assert verify_saml_response_signed(wrapped, saml_sp(), saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(_)
+    // Reference URI pointing elsewhere is refused.
+    let bad_ref = SAML_DOC_ASSERT_RSA.replace("URI=\"#_assert1\"", "URI=\"#_resp1\"")
+    assert verify_saml_response_signed(bad_ref, saml_sp(), saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(_)
+}
+
+const WA_COSE_ES384: str = "a50102033822200221583055663159effed1396f8ad65bbb000d7f4f14cd631553ac4f6a130426400abe6da6fe01f2a9d775964a2fff419473be842258308bd499f2d278bd8a1eb25e636880864f750a8d0bed96c361a41d21664c0b58fba0f4d39d85bc1778d8cb9b55f600c828"
+const WA_ATT_PACKED_ES384: str = "a363666d74667061636b65646761747453746d74a263616c673822637369675867306502306c6c88346ecd33318b47181b6882ea4c38be831bb7bc680d66d2d2ab60728cb98eecb96ec4d4ace640147dd55669631c023100a128fb341f67077095892ee815cd391161de2f4ef0b5ce8ce0a62cd31c0faf8bcfc022577de0ce9732263c736a7ecc8368617574684461746158b5a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19475d00000000000000000000000000000000000000000010101112131415161718191a1b1c1d1e1fa50102033822200221583055663159effed1396f8ad65bbb000d7f4f14cd631553ac4f6a130426400abe6da6fe01f2a9d775964a2fff419473be842258308bd499f2d278bd8a1eb25e636880864f750a8d0bed96c361a41d21664c0b58fba0f4d39d85bc1778d8cb9b55f600c828"
+const WA_ASSERT_SIG_ES384: str = "3066023100e5a128e76c3da8e7e5c22ccf71d078232157a967347ed3e18e4b6529007a7a9d660de2a1824dfdcf21bf24c7e61a3d45023100f4903ed6a68389f3afb98a5eeaffbff93a5d94a5a9d30cea12e127d8c5b16269e7dcc5e66016c1563dd34dec8a56dd48"
+const SAML_DOC_PRETTY: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_req12345678\">\n  <saml:Issuer>https://idp.example.com/entity</saml:Issuer>\n  <samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status>\n    <saml:Assertion Version=\"2.0\" ID=\"_assert1\" IssueInstant=\"2030-01-01T00:00:00Z\">\n      <saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>Y/J/QbyB1rnNZ2Tgj19POac25sBESzWyzAS20aLpa58=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>11ZXA8jssVOJV8QbrTN+u4fo2/j8zhlM96MNvKLPp1ndzP2YDC57r9zY1510NJWgnHTIJ56yFTXUPbHbVK92QzeAheeZBVAn1VtNwzKL31lDa2UPeqeyHguTfiCudqUev78BCCeQh/ruLIQChA8GO01dtABVaA81QoNao3iexUfZLKr+n8O0In4rW5QYA36Qp/a1ABaRCG6iJAFLfU0zBxYXIr0ENxmrp3+m15evcLy9MrtRENRi7EWtvxANlfskatwjCjsxDzW6vXOFmQ2pN+AW+b6/4hPvQJr46Qh+0A5pHNGiyzZOOz0KV/vB5eGexZfTshnYBQwXFBfNmkJXFQ==</ds:SignatureValue></ds:Signature>\n      <saml:Subject>\n        <saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID>\n        <saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_req12345678\" NotOnOrAfter=\"2030-01-01T00:05:00Z\"/></saml:SubjectConfirmation>\n      </saml:Subject>\n      <saml:Conditions NotOnOrAfter=\"2030-01-01T00:10:00Z\" NotBefore=\"2029-12-31T23:55:00Z\"><saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions>\n      <saml:AuthnStatement SessionIndex=\"sess-1\" AuthnInstant=\"2029-12-31T23:59:00Z\"/>\n    </saml:Assertion>\n</samlp:Response>"
+
+test "webauthn es384 packed and assertion" {
+    let packed_r = verify_webauthn_registration(wa_ceremony(),
+        bytes_of(WA_CLIENT_CREATE), wa_hex(WA_ATT_PACKED_ES384), NOW + 10, ["packed"])
+    assert packed_r is .Ok(v) && v.attestation_verified && v.cose_key.alg == -35
+    let auth_r = verify_webauthn_authentication(wa_ceremony(),
+        wa_stored_cose(WA_COSE_ES384), wa_cred_id(),
+        bytes_of(WA_CLIENT_GET), wa_hex(WA_AUTH_ASSERT),
+        wa_hex(WA_ASSERT_SIG_ES384), bytes_of("user-42"), NOW + 10)
+    assert auth_r is .Ok(v) && v.new_sign_count == 7
+}
+
+test "saml pretty-printed assertion verifies" {
+    // Whitespace text nodes and shuffled attribute order are part
+    // of the canonical form; the digest was computed over them.
+    let key = saml_idp_key_rsa(wa_hex(RSA_N_HEX), wa_hex("010001"))
+    let r = verify_saml_response_signed(SAML_DOC_PRETTY, saml_sp(), saml_idp(), key, saml_pending(), NOW + 60, 60)
+    assert r is .Ok(v) && v.name_id == "user@example.com"
+    // Inclusive canonicalization and SHA-1 are refused by name.
+    let inclusive = SAML_DOC_ASSERT_RSA.replace(
+        "http://www.w3.org/2001/10/xml-exc-c14n#\"/>",
+        "http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/>")
+    assert verify_saml_response_signed(inclusive, saml_sp(), saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(_)
+    let sha1 = SAML_DOC_ASSERT_RSA.replace(
+        "http://www.w3.org/2001/04/xmlenc#sha256",
+        "http://www.w3.org/2000/09/xmldsig#sha1")
+    assert verify_saml_response_signed(sha1, saml_sp(), saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(_)
 }

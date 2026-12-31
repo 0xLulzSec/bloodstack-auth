@@ -1,10 +1,17 @@
 # bloodstack-auth
 
 OAuth 2.0 authorization-code flow with PKCE, OpenID Connect discovery
-parsing and ID-token verification, signed session cookies, and CSRF
-tokens for Blood applications. Pure Blood, no dependencies beyond the
-standard library, and no network I/O of its own: the package builds and
-validates every message, and the caller moves bytes over HTTPS.
+parsing and ID-token verification (HS256, EdDSA, RS256/384/512, and
+ES256/384/512), WebAuthn/passkey relying-party verification, SAML 2.0
+Web Browser SSO with XML Signature verification against a pinned IdP
+key, signed session cookies, and CSRF tokens for Blood applications.
+Pure Blood, no dependencies beyond the standard library, and no
+network I/O of its own: the package builds and validates every
+message, and the caller moves bytes over HTTPS. RSA PKCS#1 v1.5 and
+ECDSA verification, SHA-384/SHA-512, and exclusive XML
+canonicalization are implemented in this package (`crypto.blood`,
+`saml.blood`) because the standard library crypto module offers
+SHA-256, HMAC, and Ed25519 only.
 
 ## What it covers
 
@@ -19,15 +26,41 @@ validates every message, and the caller moves bytes over HTTPS.
 - **OIDC discovery.** Issuer pinning against the expected issuer,
   HTTPS endpoint validation, and a hard requirement that the provider
   advertise S256 PKCE and the `code` response type.
-- **ID-token verification.** HS256 and EdDSA, including JWKS key
-  selection by `kid` for `oct` and OKP Ed25519 keys. Issuer, audience,
-  `azp`, nonce, `exp`, `iat`, `nbf`, `auth_time`, and a 24-hour
-  lifetime cap are all checked, and signatures are verified before any
-  claim is trusted.
+- **ID-token verification.** HS256, EdDSA, RS256/RS384/RS512, and
+  ES256/ES384/ES512, including JWKS key selection by `kid` for `oct`,
+  OKP Ed25519, RSA, and EC keys, with the key type required to match
+  the alg. Direct verifiers exist for HS256, EdDSA, RS256
+  (`verify_id_token_rs256`), and ES256 (`verify_id_token_es256`).
+  Issuer, audience, `azp`, nonce, `exp`, `iat`, `nbf`, `auth_time`,
+  and a 24-hour lifetime cap are all checked, and signatures are
+  verified before any claim is trusted.
 - **Signed session cookies.** Versioned `v1.` values carrying an
   HMAC-SHA256 over a domain label, the cookie name, and the payload;
   expiry and issue-time checks; key rotation across up to eight keys;
   `__Host-` prefix rules; Secure, HttpOnly, SameSite=Lax by default.
+- **WebAuthn / passkeys.** Registration and authentication option
+  JSON, a strict CBOR decoder, COSE_Key parsing, clientDataJSON
+  challenge/origin/type checks, authenticatorData parsing with
+  rpIdHash, user-presence and user-verification flags, backup flags,
+  and signature-counter clone detection. Credentials may be EdDSA
+  (-8), ES256/ES384/ES512 (-7/-35/-36), or RS256/RS384/RS512
+  (-257/-258/-259); registration options advertise all of them, EC
+  points are checked on-curve, and ECDSA signatures are converted
+  from strict DER. Registration accepts `none` attestation and
+  `packed` self-attestation with a verified signature; authentication
+  verifies the assertion signature over
+  `authenticatorData || SHA-256(clientDataJSON)`.
+- **SAML 2.0.** AuthnRequest generation for the HTTP-POST binding
+  with a pending-request record, a strict XML parser with no DTD or
+  entity expansion and namespace-URI binding, structural response
+  parsing, the Web Browser SSO profile checks (issuer, Destination,
+  InResponseTo, Recipient, audience, conditions window, status), and
+  XML Signature verification (`verify_saml_response_signed`) of an
+  enveloped signature on the Assertion, the Response, or both,
+  against an IdP public key the caller pins from trusted metadata:
+  exclusive canonicalization, one Reference to the signed element's
+  own ID, SHA-256/384/512 digests, and rsa-sha256/384/512 or
+  ecdsa-sha256/384/512 signature methods.
 - **CSRF defense.** Synchronizer tokens bound to the session id with
   their own expiry, a double-submit comparison, exact Origin checking,
   and Fetch Metadata (`Sec-Fetch-Site`) checking.
@@ -35,7 +68,7 @@ validates every message, and the caller moves bytes over HTTPS.
 ## Install
 
 ```bash
-blood pkg add github:0xLulzSec/bloodstack-auth@v0.1.0 --name bloodstack_auth
+blood pkg add github:0xLulzSec/bloodstack-auth@v0.3.0 --name bloodstack_auth
 ```
 
 Grant the `Random` capability on the dependency edge; the package uses it for state, nonce, verifier, session, and CSRF entropy.
@@ -88,6 +121,38 @@ no I/O, which keeps the whole flow deterministic under test.
 A complete runnable walkthrough lives in `main.blood` (`blood run`)
 and is explained in `examples/README.md`.
 
+WebAuthn ceremonies follow the same shape: build a ceremony, store it
+server-side bound to the browser session for single use, send the
+options JSON to the browser, then verify the response:
+
+```blood
+let ceremony = bloodstack_auth.webauthn_ceremony(
+    bloodstack_auth.new_webauthn_challenge()?,
+    "example.com", ["https://example.com"], now, 300, true)?
+let options = bloodstack_auth.webauthn_registration_options_json(
+    ceremony, "Example", user_id, user_name, display_name,
+    60000, exclude_ids, "none")?
+// After navigator.credentials.create(), with the raw response bytes:
+let credential = bloodstack_auth.verify_webauthn_registration(
+    ceremony, client_data_json, attestation_object, now, ["none"])?
+// Persist credential.credential_id, credential.public_key_cose,
+// credential.sign_count, and the backup flags against the account.
+```
+
+SAML request generation is `saml_begin_authn_request`, which returns
+the AuthnRequest XML, an auto-posting form for the IdP, and the
+pending record to store. On the ACS endpoint, verify the POSTed
+response against the IdP key pinned from its metadata (never a key
+taken from the message itself):
+
+```blood
+let idp_key = bloodstack_auth.saml_idp_key_rsa(idp_modulus, idp_exponent)
+// or bloodstack_auth.saml_idp_key_ec("P-256", idp_x, idp_y)
+let response = bloodstack_auth.verify_saml_response_post_signed(
+    saml_response_field, sp, idp, idp_key, pending, now, 60)?
+// response.name_id, response.session_index, response.attributes
+```
+
 ## Security properties
 
 - PKCE `plain` is refused; only S256 challenges are produced or
@@ -99,10 +164,13 @@ and is explained in `examples/README.md`.
   characters in URLs are refused, as are header-injection attempts in
   tokens.
 - JWT `alg` is an allowlist, never a hint taken from the token:
-  HS256 verifiers reject every other alg, including `none` and RS256
-  tokens carrying a valid HMAC, and the JWKS verifier additionally
-  requires the key type to match the alg and the key `use` to be
-  signing. A `crit` header is refused.
+  each direct verifier rejects every other alg, including `none` and
+  RS256 tokens carrying a valid HMAC, and the JWKS verifier
+  additionally requires the key type (and EC curve) to match the alg
+  and the key `use` to be signing, so an RSA key can never be used
+  as an HMAC secret. A `crit` header is refused. RSA verification
+  compares the full expected EMSA-PKCS1-v1_5 encoding in constant
+  time; ECDSA points are checked on-curve and r/s range-checked.
 - JSON is parsed strictly: duplicate keys, wrong field types, and
   trailing content are errors, for discovery documents, token
   responses, JWKS, JWT headers and payloads, and session payloads.
@@ -119,19 +187,25 @@ and is explained in `examples/README.md`.
   rotating the session id at sign-in invalidates earlier CSRF tokens.
 - Size caps apply to URLs, queries, JSON documents, tokens, cookies,
   and claim values throughout.
+- WebAuthn challenges are compared in constant time, origins must be
+  exact matches from the ceremony allowlist with a host inside the
+  rpId scope, cross-origin ceremonies and tokenBinding members are
+  refused, reserved authenticator flag bits are refused, and a
+  signature counter that fails to advance is refused as a possible
+  cloned authenticator. CBOR decoding is strict: definite lengths,
+  minimal encodings, no tags, floats, or duplicate map keys.
+- SAML XML parsing refuses DOCTYPE, comments, CDATA, processing
+  instructions, duplicate attributes, undeclared namespace prefixes,
+  and entities beyond the five predefined ones plus numeric character
+  references, so entity expansion has no foothold. Every element the
+  profile reads must be in its SAML namespace URI. Exactly one
+  assertion is accepted, encrypted assertions are refused, every
+  Signature present must verify, and a Signature anywhere except as
+  a direct child of Response or Assertion is refused
+  (signature-wrapping defense). KeyInfo in the message is ignored.
 
 ## Limits, stated plainly
 
-- **RS256 and ES256 ID tokens cannot be verified.** The Blood
-  standard library's crypto module provides SHA-256, HMAC, and
-  Ed25519, but no RSA or ECDSA verification, so this package verifies
-  HS256 and EdDSA only and fails closed with an explicit
-  unsupported-alg error for anything else. Many hosted providers sign
-  ID tokens with RS256 by default; against such a provider the
-  authorization flow, discovery parsing, and token exchange here work,
-  but ID-token verification will refuse the token until the provider
-  is configured for HS256 with a strong shared secret or for EdDSA.
-  Do not work around this by trusting an unverified token.
 - **No transport.** Fetching the discovery document and JWKS, posting
   to the token endpoint, and calling userinfo are the caller's job,
   over HTTPS with certificate verification, short timeouts, and no
@@ -144,6 +218,37 @@ and is explained in `examples/README.md`.
   as compromise.
 - **Session payloads are signed, not encrypted.** The client can read
   the subject, session id, and `data`. Keep secrets server-side.
+- **Public-key verification is pure Blood and unaudited.** The
+  Montgomery bignum, RSA, ECDSA, SHA-384/512, and exclusive-c14n
+  code in this package is tested against OpenSSL-generated vectors
+  and FIPS hash vectors, but it has had no independent audit and is
+  not constant-time. That is acceptable for verifying public keys,
+  signatures, and messages, which is all it does; there is no
+  signing or private-key operation. RSA keys are accepted from 2048
+  to 4096 bits with an odd exponent of at most 64 bits; PS256-family
+  (RSA-PSS) and Ed448 tokens are refused.
+- **WebAuthn attestation beyond `none` and `packed`
+  self-attestation fails closed.** Packed with an x5c chain, tpm,
+  android-key, android-safetynet, apple, and fido-u2f need
+  certificate-chain and metadata validation, which is not
+  implemented. Authenticator extension output is parsed as CBOR and
+  exposed, not processed. There is no public-suffix list: the caller
+  must choose an rpId that is a registrable domain. This package has
+  not been tested against a real browser or hardware authenticator;
+  its fixtures are generated vectors pinned in the test suite.
+- **SAML signature shape is deliberately narrow.** Enveloped
+  signatures with exclusive canonicalization only: inclusive c14n,
+  XPath/XSLT transforms, InclusiveNamespaces prefix lists, multiple
+  References, detached signatures, and SHA-1 are refused. The IdP
+  key must be pinned by the caller from trusted metadata; there is
+  no X.509 chain validation and KeyInfo is ignored. Encrypted
+  assertions, IdP-initiated (unsolicited) responses, and the
+  HTTP-Redirect binding (raw DEFLATE) are not supported;
+  AuthnRequests use HTTP-POST. `verify_saml_response` without a
+  pinned key still fails closed by design. Not yet tested against a
+  live IdP; fixtures are generated signed documents, including a
+  pretty-printed one, cross-checked against an independent
+  canonicalization implementation.
 - **Unaudited.** This package and the standard library crypto it
   builds on have not had an independent security audit. Review the
   code, pin exact versions, and test against your provider before
@@ -152,7 +257,10 @@ and is explained in `examples/README.md`.
 ## Development
 
 ```sh
-blood test    # 26 tests: PKCE vector, flow, JWT, JWKS, session, CSRF
+blood test    # 53 tests: PKCE vector, flow, JWT incl. RS256/ES256,
+              # JWKS, RSA/ECDSA/SHA-512 vectors, session, CSRF,
+              # CBOR/COSE vectors, WebAuthn ceremonies (EdDSA,
+              # ES256, ES384, RS256), signed SAML responses
 blood check
 blood run     # the example in main.blood
 ```
