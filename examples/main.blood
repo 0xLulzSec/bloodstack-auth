@@ -9,7 +9,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, s
 
     // 1. Discovery: fetch discovery_url(issuer) over HTTPS in real
     //    code, then parse and pin the issuer.
-    let discovery_json = "{\"issuer\":\"https://issuer.example.com\",\"authorization_endpoint\":\"https://issuer.example.com/authorize\",\"token_endpoint\":\"https://issuer.example.com/token\",\"jwks_uri\":\"https://issuer.example.com/jwks\",\"userinfo_endpoint\":\"https://issuer.example.com/userinfo\",\"code_challenge_methods_supported\":[\"S256\"],\"id_token_signing_alg_values_supported\":[\"HS256\"],\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\"],\"token_endpoint_auth_methods_supported\":[\"none\",\"client_secret_basic\"]}"
+    let discovery_json = "{\"issuer\":\"https://issuer.example.com\",\"authorization_endpoint\":\"https://issuer.example.com/authorize\",\"token_endpoint\":\"https://issuer.example.com/token\",\"jwks_uri\":\"https://issuer.example.com/jwks\",\"userinfo_endpoint\":\"https://issuer.example.com/userinfo\",\"code_challenge_methods_supported\":[\"S256\"],\"id_token_signing_alg_values_supported\":[\"HS256\"],\"response_types_supported\":[\"code\"],\"subject_types_supported\":[\"public\"],\"grant_types_supported\":[\"authorization_code\"],\"token_endpoint_auth_methods_supported\":[\"none\",\"client_secret_basic\"]}"
     let discovery = match parse_discovery(discovery_json, issuer) {
         .Ok(v) => v,
         .Err(m) => {
@@ -41,7 +41,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, s
             return
         },
     }
-    std.sys.Stdio.write_out("redirect to:\n${pending.url}\n\n")?
+    std.sys.Stdio.write_out("redirect to the authorization endpoint (url withheld: it carries state/nonce)\n\n")?
 
     // 3. Callback: validate state and expiry, then exchange the
     //    code. Send token_request over HTTPS without redirects.
@@ -98,7 +98,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, s
             return
         },
     }
-    std.sys.Stdio.write_out("Set-Cookie: ${header}\n\n")?
+    std.sys.Stdio.write_out("Set-Cookie header built (${header.len()} bytes, value withheld)\n\n")?
     let session = match verify_session(session_key, "__Host-session", session_value, now + 120) {
         .Ok(v) => v,
         .Err(m) => {

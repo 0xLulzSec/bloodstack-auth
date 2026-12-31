@@ -67,9 +67,9 @@ test "fuzz jwt and xml parsers deterministic corpus" {
         // must fail closed unless the mutation is a no-op rewrite.
         let pos = state % token.len()
         state = trust_next(state)
-        let ch = alphabet[state % alphabet.len()..state % alphabet.len() + 1]
-        if token[pos..pos + 1] != ch {
-            let mutated = "${token[0..pos]}${ch}${token[pos + 1..token.len()]}"
+        let ch = alphabet.byte(state % alphabet.len())
+        if token.byte(pos) != ch {
+            let mutated = flip_char(token, pos)
             assert verify_id_token_hs256(mutated, secret(), ISSUER, "cid", NONCE, NOW, 60) is .Err(_)
         }
         // XML mutations return a Result either way.

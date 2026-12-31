@@ -3,9 +3,34 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
-## [Unreleased]
+## Unreleased
 
-## [0.5.0] - 2027-01-01
+- **Audit hardening, second pass (tickets 01-20).** Ed25519
+  points are now checked on-curve and in the prime-order
+  subgroup ([L]P = identity), not only against a blacklist.
+  Discovery hosts refuse single-label and internal-suffix
+  names; secure-URL validation parses IPv6 literals and DNS
+  labels properly. JWKS stores start the unknown-kid negative
+  cache, cross-type/symmetric key material and empty kids are
+  refused, and `key_ops` may include public-key operations
+  beside `verify`. JWT/logout time checks cannot overflow on
+  extreme `exp`/`iat`. SAML: byte-safe base64, NameID
+  format/qualifier binding, IssueInstant freshness, bounded
+  conditions, SessionNotOnOrAfter, a replay-cache API, nested
+  AttributeValue refusal, transform-order and DigestMethod
+  strictness, `xml` namespace C14N handling, and a stricter
+  XML parser (QNames, expanded-attribute duplicates, literal
+  controls, `]]>`, declaration/BOM, mixed content).
+  `subject_types_supported` is required, hand-built discovery
+  and revoke/userinfo/end-session endpoints are host-bound,
+  charset/Cache-Control parameters tolerate spaces around
+  `=`, callback URLs accept query-bearing redirect URIs,
+  pending expiry is exclusive, Origin comparison normalizes
+  case/default-port/trailing-slash, `fetch_site_allowed`
+  refuses `same-site`, WebAuthn refuses common public-suffix
+  RP IDs and unknown extensions, and examples no longer print
+  authorization URLs or session cookies.
+
 
 - **Audit hardening.** Ed25519 point validation now refuses all
   small-order encodings (including the four order-8 points; the
@@ -87,11 +112,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   options/verification. CBOR boundary vectors (i64 extremes,
   duplicate byte-string keys, truncated heads) are in the suite.
 
-- Tested with Blood 0.0.28.
-
-## [0.4.0] - 2026-12-31
-
-
 - Unified crypto primitives: SHA-256, HMAC-SHA256, constant-time
   comparison, and operating-system randomness now have the one
   canonical implementation in `primitives.blood` (standard
@@ -122,9 +142,9 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
+## [Unreleased]
 
 ## [0.3.0] - 2026-12-31
-
 
 ### Added
 
@@ -138,18 +158,14 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 - `verify_saml_response` without a pinned key still fails closed, now pointing at `verify_saml_response_signed`.
 - The XML parser records element namespace URIs and byte spans (`XmlNode.ns_uri`, `start_pos`, `end_pos`, `ns_prefixes`, `ns_uris`) and refuses undeclared prefixes.
 
-
 ## [0.2.0] - 2026-12-31
-
 
 ### Added
 
 - WebAuthn/passkey relying-party stage: strict CBOR decoding, COSE_Key parsing, registration and authentication option JSON, clientDataJSON and authenticatorData validation, `none` and `packed` self-attestation, and EdDSA assertion verification with signature-counter clone detection. ES256/RSA credentials and other attestation formats fail closed.
 - SAML 2.0 first stage: AuthnRequest generation for the HTTP-POST binding, strict XML parsing, structural response parsing, and profile checks. Response verification always refuses until XML Signature verification lands.
 
-
 ## [0.1.0] - 2026-12-31
-
 
 ### Added
 
