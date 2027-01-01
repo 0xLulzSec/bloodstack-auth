@@ -46,8 +46,20 @@ SHA-256, HMAC, and Ed25519 only.
   (-8), ES256/ES384/ES512 (-7/-35/-36), or RS256/RS384/RS512
   (-257/-258/-259); registration options advertise all of them, EC
   points are checked on-curve, and ECDSA signatures are converted
-  from strict DER. Registration accepts `none` attestation and
-  `packed` self-attestation with a verified signature; authentication
+  from strict DER. Registration accepts `none` attestation,
+  `packed` self-attestation with a verified signature, and -
+  through `verify_webauthn_registration_with_trust` with
+  caller-pinned DER trust anchors - `packed` x5c and `fido-u2f`
+  chain attestation: the X.509 chain is validated in this
+  package (`x509.blood`: strict DER, v3, signature-algorithm
+  allowlist with SHA-1 refused, issuer chaining in presented
+  order, validity at `now`, CA/pathLen/keyUsage, duplicate and
+  unknown-critical extension refusal, RSA/EC/Ed25519 key floor)
+  and the attestation signature is verified under the leaf key,
+  with the packed leaf subject (C/O/OU=Authenticator
+  Attestation/CN, CA:false) and AAGUID extension checked.
+  `attestation_trust` reports `"none"`, `"self"`, or `"chain"`;
+  authentication
   verifies the assertion signature over
   `authenticatorData || SHA-256(clientDataJSON)`.
 - **SAML 2.0.** AuthnRequest generation for the HTTP-POST binding
@@ -73,7 +85,7 @@ SHA-256, HMAC, and Ed25519 only.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.5.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+No release tag exists yet for this package (local development version 0.6.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
 ```blood
 Dep { name: "bloodstack_auth", source: .Path { path: "../bloodstack-auth" }, caps: [.Random] }
@@ -87,7 +99,7 @@ toolchain):
 ```blood
 Workspace {
     members: ["app", "bloodstack-auth"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 ```
 
@@ -165,6 +177,13 @@ let options = bloodstack_auth.webauthn_registration_options_json(
 // After navigator.credentials.create(), with the raw response bytes:
 let credential = bloodstack_auth.verify_webauthn_registration(
     ceremony, client_data_json, attestation_object, now, ["none"])?
+// For packed x5c / fido-u2f chain attestation, pin trust anchors
+// (DER roots from your trusted configuration, never from the
+// authenticator) and allow those formats explicitly:
+// let credential = bloodstack_auth.verify_webauthn_registration_with_trust(
+//     ceremony, client_data_json, attestation_object, now,
+//     ["packed", "fido-u2f"], [root_anchor_der])?
+// credential.attestation_trust is then "chain" on success.
 // Persist with stored_from_registered(credential, user_id,
 // "example.com") so backup eligibility/state and rp_id are kept;
 // a changed backup_eligible or rp_id is refused at sign-in, a
@@ -350,11 +369,18 @@ let verified = bloodstack_auth.verify_saml_response_post_signed_relay_replay(
   signing or private-key operation. RSA keys are accepted from 2048
   to 4096 bits with an odd exponent of at most 32 bits; PS256-family
   (RSA-PSS) and Ed448 tokens are refused.
-- **WebAuthn attestation beyond `none` and `packed`
-  self-attestation fails closed.** Packed with an x5c chain, tpm,
-  android-key, android-safetynet, apple, and fido-u2f need
-  certificate-chain and metadata validation, which is not
-  implemented. Authenticator and client extension outputs are
+- **WebAuthn attestation formats are `none`, `packed`
+  (self and x5c chain), and `fido-u2f`; the rest fail closed.**
+  tpm, android-key, android-safetynet, apple, and packed ECDAA
+  are refused. Chain attestation needs caller-pinned trust
+  anchors and does no revocation (CRL/OCSP) or FIDO metadata
+  (MDS) lookup - the package does no network I/O, so anchor
+  selection, anchor removal, and revocation policy are the
+  caller's. X.509 validation refuses name-constraints and
+  restricted-EKU policies it does not apply, unknown critical
+  extensions, and non-printable name string types, so a chain
+  relying on those fails closed rather than being half-checked.
+  Authenticator and client extension outputs are
   parsed into a typed shape (`credProps`/`appid`/`largeBlob`
   checked, unknown names recorded for caller policy); acting on
   them is the caller's decision. There is no public-suffix list: the caller
@@ -367,8 +393,10 @@ let verified = bloodstack_auth.verify_saml_response_post_signed_relay_replay(
   transforms, multiple References, detached signatures, and SHA-1
   are refused. The IdP key must be pinned by the caller from
   trusted metadata; a pinned certificate is only a key-extraction
-  anchor, there is no X.509 chain/expiry/name validation, and
-  KeyInfo in the message is ignored. Encrypted assertions,
+  anchor, SAML itself does no X.509 chain/expiry/name validation
+  on that pin (callers wanting it can run
+  `verify_x509_certificate_chain` over the metadata chain first),
+  and KeyInfo in the message is ignored. Encrypted assertions,
   IdP-initiated (unsolicited) responses, and the HTTP-Redirect
   binding (raw DEFLATE) are not supported; AuthnRequests use
   HTTP-POST. Unknown wrapper elements (Extensions, Advice) and

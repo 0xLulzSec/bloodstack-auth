@@ -26,8 +26,7 @@ configuration.
 ## Reporting a vulnerability
 
 Do not open a public issue. Use this repository's Security tab →
-Report a vulnerability, or contact the maintainer through the
-repository owner profile. Include the commit SHA, Blood toolchain
+Report a vulnerability, or email anonymous@rebirth666.com. Include the commit SHA, Blood toolchain
 version, affected component (OIDC / WebAuthn / SAML / session),
 a minimal reproduction, and observed impact. Redact real secrets
 and real user data.

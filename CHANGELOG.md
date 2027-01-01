@@ -5,6 +5,24 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## Unreleased
 
+- **WebAuthn chain attestation + X.509 chain validation.**
+  `verify_webauthn_registration_with_trust` verifies `packed`
+  x5c and `fido-u2f` attestation against caller-pinned DER
+  trust anchors; the anchorless entry point keeps failing
+  closed for both. New `x509.blood` validates chains fail-closed
+  (strict DER, v3 only, SHA-1/RSA-PSS/DSA refused, issuer order,
+  validity at `now` for leaf/intermediates/anchor,
+  basicConstraints CA + pathLen, keyUsage, restricted EKU and
+  unknown/duplicate critical extensions refused, RSA 2048-4096 /
+  EC P-256/P-384/P-521 / Ed25519 key floor) and is also exposed
+  as `verify_x509_certificate_chain`. Packed leaf subject
+  (C/O/OU=Authenticator Attestation/CN, CA:false) and AAGUID
+  extension are checked; `attestation_trust` gains `"chain"` and
+  `aaguid_authenticated` is set only for a matching AAGUID
+  extension at chain level. No revocation or FIDO metadata
+  lookup; tpm/android-key/android-safetynet/apple/ECDAA still
+  fail closed. Package version 0.6.0.
+
 - **SAML expansion.** `InclusiveNamespaces` PrefixList is now
   honoured on both the CanonicalizationMethod and the
   exclusive-c14n Transform (malformed lists refused by name).

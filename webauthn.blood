@@ -10,13 +10,18 @@ namespace bloodstack_auth
 // and are converted strictly before verification.
 //
 // Scope, stated plainly:
-// - Attestation formats: "none" (attStmt must be empty) and
-//   "packed" self-attestation (no x5c) with an EdDSA, ES256/384/512,
-//   or RS256/384/512 signature matching the credential alg is
-//   verified. Packed with an x5c chain, and every other format
-//   (tpm, android-key, android-safetynet, apple, fido-u2f), fail
-//   closed: certificate-chain and metadata validation are not
-//   implemented here, and an unverified chain is never trusted.
+// - Attestation formats: "none" (attStmt must be empty), "packed"
+//   self-attestation (no x5c, signature under the credential key),
+//   "packed" with an x5c chain, and "fido-u2f", the last two only
+//   through verify_webauthn_registration_with_trust with caller-
+//   pinned trust anchors: the chain is validated in x509.blood
+//   (signatures, validity, CA/pathLen/keyUsage, critical
+//   extensions, key floor) and the attestation signature is
+//   verified under the leaf key. Without anchors they fail closed.
+//   Every other format (tpm, android-key, android-safetynet,
+//   apple, packed ECDAA) fails closed: no metadata (MDS) lookup
+//   or revocation fetch is done here, and an unverified chain is
+//   never trusted.
 // - No transport, storage, or browser code. The caller stores the
 //   ceremony challenge server-side, bound to the browser session,
 //   single-use, with the expiry carried in WebAuthnCeremony, and
@@ -1377,12 +1382,13 @@ pub struct RegisteredCredential {
     pub backup_state: bool
     pub user_verified: bool
     pub attestation_format: str
-    // True only means a packed self-attestation signature
-    // verified: possession of the credential key, not trust in
-    // the authenticator. attestation_trust is "none" or "self";
-    // there is no chain-verified level in this package, and the
-    // AAGUID/backup flags are unauthenticated claims at both
-    // levels (aaguid_authenticated is always false here).
+    // attestation_trust is "none" (no attestation), "self"
+    // (packed self-attestation: possession of the credential
+    // key, not trust in the authenticator), or "chain" (packed
+    // x5c / fido-u2f verified to a caller-pinned trust anchor).
+    // aaguid_authenticated is true only at "chain" level when
+    // the leaf carries an AAGUID extension matching authData;
+    // backup flags remain unauthenticated claims at every level.
     pub attestation_verified: bool
     pub attestation_trust: str
     pub aaguid_authenticated: bool
@@ -1397,7 +1403,111 @@ pub struct RegisteredCredential {
 // when this package could verify it. On success, persist every
 // field of RegisteredCredential bound to the user account, and
 // refuse a credential_id that is already registered to anyone.
+// This entry point has no trust anchors, so packed x5c and
+// fido-u2f fail closed here; use the _with_trust entry point for
+// chain attestation.
 pub fn verify_webauthn_registration(ceremony: WebAuthnCeremony, client_data_json: Vec<u8>, attestation_object: Vec<u8>, now: i64, allowed_attestation_formats: Vec<str>) -> Result<RegisteredCredential, str> {
+    verify_webauthn_registration_impl(ceremony, client_data_json,
+        attestation_object, now, allowed_attestation_formats,
+        Vec.new<Vec<u8>>())
+}
+
+// Chain-attestation entry point: trust_anchor_certs_der are DER
+// trust anchors (roots, or pinned intermediates) from the
+// caller's trusted configuration - for example a FIDO MDS root
+// the caller chose - never bytes from the authenticator. Packed
+// x5c and fido-u2f verify only if the presented chain terminates
+// at one of these anchors (see x509.blood for exactly what is
+// checked; revocation and metadata lookup stay with the caller).
+pub fn verify_webauthn_registration_with_trust(ceremony: WebAuthnCeremony, client_data_json: Vec<u8>, attestation_object: Vec<u8>, now: i64, allowed_attestation_formats: Vec<str>, trust_anchor_certs_der: Vec<Vec<u8>>) -> Result<RegisteredCredential, str> {
+    verify_webauthn_registration_impl(ceremony, client_data_json,
+        attestation_object, now, allowed_attestation_formats,
+        trust_anchor_certs_der)
+}
+
+// Extracts the x5c certificate array from an attStmt map.
+priv fn att_stmt_x5c(att_stmt: CborValue) -> Result<Vec<Vec<u8>>, str> {
+    let x5c_r = cbor_map_get_text(att_stmt, "x5c")
+    let x5c_found = match x5c_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if x5c_found is .None { return .Err("attStmt x5c is absent") }
+    let x5c = x5c_found ?? cbor_blank("null")
+    if x5c.kind != "array" || x5c.items.is_empty() || x5c.items.len() > 8 {
+        return .Err("attStmt x5c must be an array of 1 to 8 certificates")
+    }
+    let out = Vec.new<Vec<u8>>()
+    let total: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= x5c.items.len() { break }
+        let item = x5c.items[i]
+        if item.kind != "bytes" || item.bytes_value.is_empty()
+            || item.bytes_value.len() > 16384 {
+            return .Err("attStmt x5c entry has the wrong shape")
+        }
+        total = total + item.bytes_value.len()
+        if total > 65536 {
+            return .Err("attStmt x5c chain is too large")
+        }
+        out.push(item.bytes_value.clone())
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+priv fn att_stmt_sig(att_stmt: CborValue) -> Result<Vec<u8>, str> {
+    let sig_r = cbor_map_get_text(att_stmt, "sig")
+    let sig_found = match sig_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if sig_found is .None { return .Err("attStmt sig is absent") }
+    let sig_value = sig_found ?? cbor_blank("null")
+    if sig_value.kind != "bytes" || sig_value.bytes_value.is_empty()
+        || sig_value.bytes_value.len() > 1024 {
+        return .Err("attStmt sig has the wrong shape")
+    }
+    .Ok(sig_value.bytes_value.clone())
+}
+
+// Verifies an attestation signature under a leaf certificate key
+// for a COSE alg. The alg must match the leaf key type (and EC
+// curve) exactly; anything else is refused, never reinterpreted.
+priv fn cert_key_verify(leaf: X509Cert, alg: i64, signed: Vec<u8>, signature: Vec<u8>) -> bool {
+    let key = cose_blank()
+    key.alg = alg
+    if alg == -8 {
+        if leaf.key_kind != "ed25519" { return false }
+        key.kty = 1
+        key.crv = 6
+        key.x = leaf.key_x.clone()
+    } else if alg == -7 || alg == -35 || alg == -36 {
+        let curve = if alg == -7 { "P-256" }
+            else if alg == -35 { "P-384" } else { "P-521" }
+        if leaf.key_kind != "ec" || leaf.key_curve != curve { return false }
+        key.kty = 2
+        key.x = leaf.key_x.clone()
+        key.y = leaf.key_y.clone()
+    } else if alg == -257 || alg == -258 || alg == -259 {
+        if leaf.key_kind != "rsa" { return false }
+        key.kty = 3
+        key.n = leaf.key_modulus.clone()
+        key.e = leaf.key_exponent.clone()
+    } else {
+        return false
+    }
+    cose_verify(key, signed, signature)
+}
+
+// Leaf policy shared by packed x5c and fido-u2f: an attestation
+// leaf is an end-entity signing key, never a CA.
+priv fn attestation_leaf_error(leaf: X509Cert) -> str {
+    if leaf.is_ca {
+        return "attestation leaf certificate must not be a CA"
+    }
+    if leaf.has_key_usage && !leaf.ku_digital_signature {
+        return "attestation leaf keyUsage lacks digitalSignature"
+    }
+    ""
+}
+
+priv fn verify_webauthn_registration_impl(ceremony: WebAuthnCeremony, client_data_json: Vec<u8>, attestation_object: Vec<u8>, now: i64, allowed_attestation_formats: Vec<str>, trust_anchor_certs_der: Vec<Vec<u8>>) -> Result<RegisteredCredential, str> {
     let pe = ceremony_purpose_error(ceremony, "registration")
     if !pe.is_empty() { return .Err(pe) }
     let e = ceremony_live_error(ceremony, now)
@@ -1488,6 +1598,8 @@ pub fn verify_webauthn_registration(ceremony: WebAuthnCeremony, client_data_json
         }
     }
     let attestation_verified = false
+    let attestation_trust = "none"
+    let aaguid_authenticated = false
     if fmt == "none" {
         if att_stmt.keys.len() != 0 {
             return .Err("none attestation must carry an empty attStmt")
@@ -1504,11 +1616,6 @@ pub fn verify_webauthn_registration(ceremony: WebAuthnCeremony, client_data_json
             }
             i = i + 1
         }
-        let x5c_r = cbor_map_get_text(att_stmt, "x5c")
-        let x5c = match x5c_r { .Ok(v) => v, .Err(m) => return .Err(m) }
-        if !(x5c is .None) {
-            return .Err("packed attestation with an x5c chain cannot be verified by this package")
-        }
         let ecdaa_r = cbor_map_get_text(att_stmt, "ecdaaKeyId")
         let ecdaa = match ecdaa_r { .Ok(v) => v, .Err(m) => return .Err(m) }
         if !(ecdaa is .None) {
@@ -1518,23 +1625,119 @@ pub fn verify_webauthn_registration(ceremony: WebAuthnCeremony, client_data_json
         let alg_found = match alg_r { .Ok(v) => v, .Err(m) => return .Err(m) }
         if alg_found is .None { return .Err("packed attStmt alg is absent") }
         let alg_value = alg_found ?? cbor_blank("null")
-        if (alg_value.kind != "nint" && alg_value.kind != "uint")
-            || alg_value.int_value != auth.cose_key.alg {
-            return .Err("packed attStmt alg must match the credential alg")
+        if alg_value.kind != "nint" && alg_value.kind != "uint" {
+            return .Err("packed attStmt alg must be an integer")
         }
-        let sig_r = cbor_map_get_text(att_stmt, "sig")
-        let sig_found = match sig_r { .Ok(v) => v, .Err(m) => return .Err(m) }
-        if sig_found is .None { return .Err("packed attStmt sig is absent") }
-        let sig_value = sig_found ?? cbor_blank("null")
-        if sig_value.kind != "bytes" || sig_value.bytes_value.is_empty()
-            || sig_value.bytes_value.len() > 1024 {
-            return .Err("packed attStmt sig has the wrong shape")
+        let att_alg = alg_value.int_value
+        if !cose_alg_supported(att_alg) {
+            return .Err("packed attStmt alg cannot be verified by this package")
         }
+        let sig_r = att_stmt_sig(att_stmt)
+        let sig = match sig_r { .Ok(v) => v, .Err(m) => return .Err(m) }
         let signed = bytes_concat(auth.raw, sha256_digest(client_data_json))
-        if !cose_verify(auth.cose_key, signed, sig_value.bytes_value) {
-            return .Err("packed attestation signature does not verify")
+        let x5c_r = cbor_map_get_text(att_stmt, "x5c")
+        let x5c = match x5c_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        if x5c is .None {
+            // Self-attestation: alg must be the credential alg and
+            // the signature must verify under the credential key.
+            if att_alg != auth.cose_key.alg {
+                return .Err("packed attStmt alg must match the credential alg")
+            }
+            if !cose_verify(auth.cose_key, signed, sig) {
+                return .Err("packed attestation signature does not verify")
+            }
+            attestation_verified = true
+            attestation_trust = "self"
+        } else {
+            // Full attestation: chain to a caller-pinned anchor,
+            // WebAuthn packed leaf requirements, then the
+            // signature under the leaf key. No anchors, no trust.
+            if trust_anchor_certs_der.is_empty() {
+                return .Err("packed x5c attestation requires trust anchors")
+            }
+            let chain_r = att_stmt_x5c(att_stmt)
+            let chain = match chain_r {
+                .Ok(v) => v, .Err(m) => return .Err(m),
+            }
+            let leaf_r = x509_validate_chain(chain,
+                trust_anchor_certs_der, now)
+            let leaf = match leaf_r {
+                .Ok(v) => v, .Err(m) => return .Err(m),
+            }
+            let leaf_e = attestation_leaf_error(leaf)
+            if !leaf_e.is_empty() { return .Err(leaf_e) }
+            if !leaf.has_basic_constraints {
+                return .Err("packed attestation leaf must carry basicConstraints CA:false")
+            }
+            if leaf.subject_c.len() != 2 || leaf.subject_o.is_empty()
+                || leaf.subject_ou != "Authenticator Attestation"
+                || leaf.subject_cn.is_empty() {
+                return .Err("packed attestation leaf subject is refused")
+            }
+            if leaf.has_aaguid_ext {
+                if !saml_bytes_equal(leaf.aaguid_ext, auth.aaguid) {
+                    return .Err("packed attestation AAGUID extension does not match authData")
+                }
+                aaguid_authenticated = true
+            }
+            if !cert_key_verify(leaf, att_alg, signed, sig) {
+                return .Err("packed attestation signature does not verify")
+            }
+            attestation_verified = true
+            attestation_trust = "chain"
+        }
+    } else if fmt == "fido-u2f" {
+        // FIDO U2F attestation (WebAuthn section 8.6): ES256
+        // credential, attStmt {sig, x5c}, signature over
+        // 0x00 || rpIdHash || clientDataHash || credentialId ||
+        // 0x04 || x || y under the attestation leaf key, chain
+        // to a caller-pinned anchor.
+        let i: u64 = 0
+        loop {
+            if i >= att_stmt.keys.len() { break }
+            let k = att_stmt.keys[i]
+            if k.kind != "text"
+                || (k.text_value != "sig" && k.text_value != "x5c") {
+                return .Err("fido-u2f attStmt label is refused")
+            }
+            i = i + 1
+        }
+        if auth.cose_key.alg != -7 || auth.cose_key.kty != 2
+            || auth.cose_key.crv != 1 {
+            return .Err("fido-u2f credential must be ES256")
+        }
+        if trust_anchor_certs_der.is_empty() {
+            return .Err("fido-u2f attestation requires trust anchors")
+        }
+        let chain_r = att_stmt_x5c(att_stmt)
+        let chain = match chain_r {
+            .Ok(v) => v, .Err(m) => return .Err(m),
+        }
+        let leaf_r = x509_validate_chain(chain,
+            trust_anchor_certs_der, now)
+        let leaf = match leaf_r {
+            .Ok(v) => v, .Err(m) => return .Err(m),
+        }
+        let leaf_e = attestation_leaf_error(leaf)
+        if !leaf_e.is_empty() { return .Err(leaf_e) }
+        if leaf.key_kind != "ec" || leaf.key_curve != "P-256" {
+            return .Err("fido-u2f attestation leaf must be EC P-256")
+        }
+        let sig_r = att_stmt_sig(att_stmt)
+        let sig = match sig_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let signed = Vec.new<u8>()
+        signed.push(0)
+        for b in auth.rp_id_hash { signed.push(b) }
+        for b in sha256_digest(client_data_json) { signed.push(b) }
+        for b in auth.credential_id { signed.push(b) }
+        signed.push(4)
+        for b in auth.cose_key.x { signed.push(b) }
+        for b in auth.cose_key.y { signed.push(b) }
+        if !cert_key_verify(leaf, -7, signed, sig) {
+            return .Err("fido-u2f attestation signature does not verify")
         }
         attestation_verified = true
+        attestation_trust = "chain"
     } else {
         return .Err("attestation format cannot be verified by this package")
     }
@@ -1549,8 +1752,8 @@ pub fn verify_webauthn_registration(ceremony: WebAuthnCeremony, client_data_json
         user_verified: auth.user_verified,
         attestation_format: fmt.clone(),
         attestation_verified: attestation_verified,
-        attestation_trust: if attestation_verified { "self" } else { "none" },
-        aaguid_authenticated: false,
+        attestation_trust: attestation_trust.clone(),
+        aaguid_authenticated: aaguid_authenticated,
         user_handle: ceremony.user_handle.clone(),
         extensions: auth.extensions,
         token_binding_status: client_data.token_binding_status.clone(),

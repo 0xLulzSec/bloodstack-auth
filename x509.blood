@@ -1,0 +1,812 @@
+namespace bloodstack_auth
+
+// X.509 certificate parsing and chain validation (RFC 5280),
+// fail-closed, for WebAuthn packed/fido-u2f attestation and for
+// callers that pin their own trust anchors.
+//
+// What is validated, for every certificate in the chain and for
+// the trust anchor it terminates at:
+// - strict DER (definite, minimal lengths; single-byte tags; no
+//   trailing bytes), version v3, positive serial of at most 20
+//   octets, inner and outer signature algorithms identical;
+// - signature algorithm allowlist: sha256/384/512WithRSAEncryption,
+//   ecdsa-with-SHA256/384/512, Ed25519. SHA-1, RSA-PSS, DSA and
+//   every other algorithm are refused by name;
+// - issuer/subject chaining in presented order (leaf first, each
+//   issuer exactly the next subject, final issuer exactly a
+//   caller-pinned trust anchor subject), with the signature over
+//   the exact TBSCertificate bytes verified under the issuer key;
+// - validity window at the caller-supplied `now` for leaf,
+//   intermediates and anchor alike;
+// - basicConstraints: intermediates and the anchor must be
+//   CA:true, pathLenConstraint is honoured, and a leaf presented
+//   for attestation must not be a CA;
+// - keyUsage when present: keyCertSign for issuers,
+//   digitalSignature for an attestation leaf;
+// - extendedKeyUsage when present must allow anyExtendedKeyUsage
+//   (a restricted EKU is a policy this package does not apply, so
+//   it fails closed rather than being ignored);
+// - duplicate extensions and unknown critical extensions are
+//   refused; known-but-unenforced extensions (SAN, policies,
+//   CRLDP, AIA, ...) are refused when marked critical;
+// - subjectPublicKeyInfo key floor: RSA 2048-4096 bits, odd
+//   modulus, odd exponent in [3, 2^32); EC P-256/P-384/P-521
+//   on-curve; Ed25519 valid point. Compressed EC points refused.
+//
+// What is NOT done here, stated plainly: revocation (no CRL or
+// OCSP fetch - the package does no network I/O), name constraints,
+// certificate policies, and FIDO metadata (MDS) lookup. Choosing
+// trust anchors, and removing a compromised one, is the caller's
+// job; an empty anchor list verifies nothing.
+
+priv struct X509Cert {
+    raw: Vec<u8>
+    tbs_raw: Vec<u8>
+    sig_alg_oid: Vec<u8>
+    signature: Vec<u8>
+    issuer_raw: Vec<u8>
+    subject_raw: Vec<u8>
+    not_before: i64
+    not_after: i64
+    key_kind: str
+    key_curve: str
+    key_x: Vec<u8>
+    key_y: Vec<u8>
+    key_modulus: Vec<u8>
+    key_exponent: Vec<u8>
+    is_ca: bool
+    has_basic_constraints: bool
+    path_len: i64
+    has_key_usage: bool
+    ku_digital_signature: bool
+    ku_key_cert_sign: bool
+    subject_c: str
+    subject_o: str
+    subject_ou: str
+    subject_cn: str
+    aaguid_ext: Vec<u8>
+    has_aaguid_ext: bool
+}
+
+priv fn x509_blank() -> X509Cert {
+    X509Cert {
+        raw: Vec.new<u8>(), tbs_raw: Vec.new<u8>(),
+        sig_alg_oid: Vec.new<u8>(), signature: Vec.new<u8>(),
+        issuer_raw: Vec.new<u8>(), subject_raw: Vec.new<u8>(),
+        not_before: 0, not_after: 0,
+        key_kind: "", key_curve: "",
+        key_x: Vec.new<u8>(), key_y: Vec.new<u8>(),
+        key_modulus: Vec.new<u8>(), key_exponent: Vec.new<u8>(),
+        is_ca: false, has_basic_constraints: false, path_len: -1,
+        has_key_usage: false, ku_digital_signature: false,
+        ku_key_cert_sign: false,
+        subject_c: "", subject_o: "", subject_ou: "", subject_cn: "",
+        aaguid_ext: Vec.new<u8>(), has_aaguid_ext: false,
+    }
+}
+
+priv fn x509_oid(hex: str) -> Vec<u8> { saml_oid_bytes(hex) }
+
+priv fn x509_str_of(bs: Vec<u8>) -> Result<str, str> {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= bs.len() { break }
+        if bs[i] < 32 || bs[i] > 126 {
+            return .Err("x509: name value is not printable ASCII")
+        }
+        buf.push_byte(bs[i])
+        i = i + 1
+    }
+    let r = try buf.to_str()
+    match r { .Ok(v) => .Ok(v), .Err(_) => .Err("x509: name value is not text") }
+}
+
+// Positive DER INTEGER, canonical, at most max_len content octets.
+priv fn x509_der_uint(bs: Vec<u8>, tlv: SamlDerTlv, max_len: u64) -> Result<i64, str> {
+    if tlv.tag != 2 { return .Err("x509: integer expected") }
+    let c = saml_der_content(bs, tlv)
+    if c.is_empty() || c.len() > max_len {
+        return .Err("x509: integer length is refused")
+    }
+    if c[0] >= 128 { return .Err("x509: negative integer is refused") }
+    if c.len() > 1 && c[0] == 0 && c[1] < 128 {
+        return .Err("x509: non-canonical integer is refused")
+    }
+    let v: i64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= c.len() { break }
+        v = v * 256 + c[i].to_i64()
+        i = i + 1
+    }
+    .Ok(v)
+}
+
+priv fn x509_days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y_in - 1 } else { y_in }
+    let era = if y >= 0 { y } else { y - 399 } / 400
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+// UTCTime (tag 23, YYMMDDHHMMSSZ) or GeneralizedTime (tag 24,
+// YYYYMMDDHHMMSSZ), Zulu only: offsets and fractions are refused
+// rather than reinterpreted.
+priv fn x509_parse_time(bs: Vec<u8>, tlv: SamlDerTlv) -> Result<i64, str> {
+    let c = saml_der_content(bs, tlv)
+    let year: i64 = 0
+    let pos: u64 = 0
+    if tlv.tag == 23 {
+        if c.len() != 13 { return .Err("x509: UTCTime shape is refused") }
+        let yy = x509_two_digits(c, 0)
+        if yy < 0 { return .Err("x509: UTCTime is not digits") }
+        year = if yy < 50 { 2000 + yy } else { 1900 + yy }
+        pos = 2
+    } else if tlv.tag == 24 {
+        if c.len() != 15 { return .Err("x509: GeneralizedTime shape is refused") }
+        let hi = x509_two_digits(c, 0)
+        let lo = x509_two_digits(c, 2)
+        if hi < 0 || lo < 0 { return .Err("x509: GeneralizedTime is not digits") }
+        year = hi * 100 + lo
+        pos = 4
+    } else {
+        return .Err("x509: validity time type is refused")
+    }
+    if c[c.len() - 1] != 90 { return .Err("x509: validity time must be Zulu") }
+    let month = x509_two_digits(c, pos)
+    let day = x509_two_digits(c, pos + 2)
+    let hour = x509_two_digits(c, pos + 4)
+    let minute = x509_two_digits(c, pos + 6)
+    let second = x509_two_digits(c, pos + 8)
+    if month < 1 || month > 12 || day < 1 || day > 31
+        || hour > 23 || minute > 59 || second > 60 {
+        return .Err("x509: validity time is out of range")
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    let dim = if month == 2 { if leap { 29 } else { 28 } }
+        else if month == 4 || month == 6 || month == 9 || month == 11 { 30 }
+        else { 31 }
+    if day > dim { return .Err("x509: validity day is out of range") }
+    .Ok(x509_days_from_civil(year, month, day) * 86400
+        + hour * 3600 + minute * 60 + second)
+}
+
+priv fn x509_two_digits(c: Vec<u8>, pos: u64) -> i64 {
+    if pos + 1 >= c.len() { return -1 }
+    let a = c[pos]
+    let b = c[pos + 1]
+    if a < 48 || a > 57 || b < 48 || b > 57 { return -1 }
+    (a - 48).to_i64() * 10 + (b - 48).to_i64()
+}
+
+// AlgorithmIdentifier: returns the OID content bytes; params are
+// checked against the caller's expectation ("null", "absent",
+// "oid" curve handled by SPKI parsing instead).
+priv fn x509_alg_oid(bs: Vec<u8>, tlv: SamlDerTlv, params: str) -> Result<Vec<u8>, str> {
+    if tlv.tag != 48 { return .Err("x509: algorithm identifier shape is refused") }
+    let parts_r = saml_der_children(bs, tlv)
+    let parts = match parts_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if parts.is_empty() || parts.len() > 2 || parts[0].tag != 6 {
+        return .Err("x509: algorithm identifier shape is refused")
+    }
+    if params == "null" {
+        if parts.len() != 2 || parts[1].tag != 5 || parts[1].content_len != 0 {
+            return .Err("x509: algorithm parameters must be NULL")
+        }
+    } else if params == "absent" {
+        if parts.len() != 1 {
+            return .Err("x509: algorithm parameters must be absent")
+        }
+    }
+    .Ok(saml_der_content(bs, parts[0]))
+}
+
+// Signature algorithm allowlist. Returns "rsa:SHA-256" style, or
+// "" for anything refused (SHA-1 included).
+priv fn x509_sig_alg(oid: Vec<u8>) -> str {
+    if saml_bytes_equal(oid, x509_oid("2a864886f70d01010b")) { return "rsa:SHA-256" }
+    if saml_bytes_equal(oid, x509_oid("2a864886f70d01010c")) { return "rsa:SHA-384" }
+    if saml_bytes_equal(oid, x509_oid("2a864886f70d01010d")) { return "rsa:SHA-512" }
+    if saml_bytes_equal(oid, x509_oid("2a8648ce3d040302")) { return "ec:SHA-256" }
+    if saml_bytes_equal(oid, x509_oid("2a8648ce3d040303")) { return "ec:SHA-384" }
+    if saml_bytes_equal(oid, x509_oid("2a8648ce3d040304")) { return "ec:SHA-512" }
+    if saml_bytes_equal(oid, x509_oid("2b6570")) { return "ed25519:" }
+    ""
+}
+
+priv fn x509_parse_spki(mut cert: X509Cert, bs: Vec<u8>, tlv: SamlDerTlv) -> str {
+    if tlv.tag != 48 { return ("x509: subjectPublicKeyInfo shape is refused") }
+    let parts_r = saml_der_children(bs, tlv)
+    let parts = match parts_r { .Ok(v) => v, .Err(m) => return (m) }
+    if parts.len() != 2 || parts[0].tag != 48 || parts[1].tag != 3 {
+        return ("x509: subjectPublicKeyInfo shape is refused")
+    }
+    let bit = saml_der_content(bs, parts[1])
+    if bit.is_empty() || bit[0] != 0 {
+        return ("x509: public key BIT STRING is refused")
+    }
+    let key_bytes = bytes_slice(bit, 1, bit.len())
+    let alg_r = saml_der_children(bs, parts[0])
+    let alg = match alg_r { .Ok(v) => v, .Err(m) => return (m) }
+    if alg.is_empty() || alg.len() > 2 || alg[0].tag != 6 {
+        return ("x509: key algorithm shape is refused")
+    }
+    let oid = saml_der_content(bs, alg[0])
+    if saml_bytes_equal(oid, x509_oid("2a864886f70d010101")) {
+        if alg.len() != 2 || alg[1].tag != 5 || alg[1].content_len != 0 {
+            return ("x509: RSA algorithm parameters are refused")
+        }
+        let seq_r = saml_der_read(key_bytes, 0)
+        let seq = match seq_r { .Ok(v) => v, .Err(m) => return (m) }
+        if seq.tag != 48 || seq.next_pos != key_bytes.len() {
+            return ("x509: RSA public key shape is refused")
+        }
+        let ints_r = saml_der_children(key_bytes, seq)
+        let ints = match ints_r { .Ok(v) => v, .Err(m) => return (m) }
+        if ints.len() != 2 || ints[0].tag != 2 || ints[1].tag != 2 {
+            return ("x509: RSA public key shape is refused")
+        }
+        let modulus = saml_der_content(key_bytes, ints[0])
+        let exponent = saml_der_content(key_bytes, ints[1])
+        if modulus.is_empty() || exponent.is_empty()
+            || modulus[0] >= 128 || exponent[0] >= 128
+            || (modulus.len() > 1 && modulus[0] == 0 && modulus[1] < 128)
+            || (exponent.len() > 1 && exponent[0] == 0 && exponent[1] < 128) {
+            return ("x509: RSA public key integer is refused")
+        }
+        cert.key_kind = "rsa"
+        cert.key_modulus = strip_leading_zeros(modulus)
+        cert.key_exponent = strip_leading_zeros(exponent)
+        let floor = saml_idp_key_error(saml_idp_key_rsa(
+            cert.key_modulus.clone(), cert.key_exponent.clone()))
+        if !floor.is_empty() { return ("x509: RSA public key is below the policy floor") }
+        return ""
+    }
+    if saml_bytes_equal(oid, x509_oid("2a8648ce3d0201")) {
+        if alg.len() != 2 || alg[1].tag != 6 {
+            return ("x509: EC curve parameters are refused")
+        }
+        let curve_oid = saml_der_content(bs, alg[1])
+        let curve = ""
+        let size: u64 = 0
+        if saml_bytes_equal(curve_oid, x509_oid("2a8648ce3d030107")) {
+            curve = "P-256"
+            size = 32
+        } else if saml_bytes_equal(curve_oid, x509_oid("2b81040022")) {
+            curve = "P-384"
+            size = 48
+        } else if saml_bytes_equal(curve_oid, x509_oid("2b81040023")) {
+            curve = "P-521"
+            size = 66
+        } else {
+            return ("x509: EC curve is refused")
+        }
+        if key_bytes.len() != 1 + 2 * size || key_bytes[0] != 4 {
+            return ("x509: EC point form is refused")
+        }
+        cert.key_kind = "ec"
+        cert.key_curve = curve.clone()
+        cert.key_x = bytes_slice(key_bytes, 1, 1 + size)
+        cert.key_y = bytes_slice(key_bytes, 1 + size, 1 + 2 * size)
+        if !ec_public_key_valid(curve, cert.key_x, cert.key_y) {
+            return ("x509: EC public key is not on the curve")
+        }
+        return ""
+    }
+    if saml_bytes_equal(oid, x509_oid("2b6570")) {
+        if alg.len() != 1 {
+            return ("x509: Ed25519 algorithm parameters must be absent")
+        }
+        if key_bytes.len() != 32 || !ed25519_point_valid(key_bytes) {
+            return ("x509: Ed25519 public key is refused")
+        }
+        cert.key_kind = "ed25519"
+        cert.key_x = key_bytes
+        return ""
+    }
+    "x509: public key algorithm is refused"
+}
+
+// RDNSequence walk for the subject attributes attestation cares
+// about. Every attribute value must be a printable string type;
+// anything else (teletex, BMP, ...) is refused rather than
+// decoded leniently into a comparison.
+priv fn x509_parse_name(mut cert: X509Cert, bs: Vec<u8>, tlv: SamlDerTlv, is_subject: bool) -> str {
+    if tlv.tag != 48 { return ("x509: name shape is refused") }
+    let rdns_r = saml_der_children(bs, tlv)
+    let rdns = match rdns_r { .Ok(v) => v, .Err(m) => return (m) }
+    if rdns.is_empty() { return ("x509: empty name is refused") }
+    let i: u64 = 0
+    loop {
+        if i >= rdns.len() { break }
+        if rdns[i].tag != 49 { return ("x509: RDN shape is refused") }
+        let atvs_r = saml_der_children(bs, rdns[i])
+        let atvs = match atvs_r { .Ok(v) => v, .Err(m) => return (m) }
+        if atvs.is_empty() { return ("x509: empty RDN is refused") }
+        let j: u64 = 0
+        loop {
+            if j >= atvs.len() { break }
+            if atvs[j].tag != 48 { return ("x509: attribute shape is refused") }
+            let pair_r = saml_der_children(bs, atvs[j])
+            let pair = match pair_r { .Ok(v) => v, .Err(m) => return (m) }
+            if pair.len() != 2 || pair[0].tag != 6 {
+                return ("x509: attribute shape is refused")
+            }
+            let tag = pair[1].tag
+            if tag != 12 && tag != 19 && tag != 22 {
+                return ("x509: name value string type is refused")
+            }
+            if is_subject {
+                let oid = saml_der_content(bs, pair[0])
+                let value_r = x509_str_of(saml_der_content(bs, pair[1]))
+                let value = match value_r {
+                    .Ok(v) => v, .Err(m) => return (m),
+                }
+                if saml_bytes_equal(oid, x509_oid("550406")) {
+                    if !cert.subject_c.is_empty() {
+                        return ("x509: duplicate subject country is refused")
+                    }
+                    cert.subject_c = value
+                } else if saml_bytes_equal(oid, x509_oid("55040a")) {
+                    if cert.subject_o.is_empty() { cert.subject_o = value }
+                } else if saml_bytes_equal(oid, x509_oid("55040b")) {
+                    if cert.subject_ou.is_empty() { cert.subject_ou = value }
+                } else if saml_bytes_equal(oid, x509_oid("550403")) {
+                    if cert.subject_cn.is_empty() { cert.subject_cn = value }
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn x509_known_noncritical(oid: Vec<u8>) -> bool {
+    // SAN, IAN, SKID, AKID, policies, CRLDP, AIA, name
+    // constraints, policy mappings/constraints, inhibit-any.
+    saml_bytes_equal(oid, x509_oid("551d11"))
+        || saml_bytes_equal(oid, x509_oid("551d12"))
+        || saml_bytes_equal(oid, x509_oid("551d0e"))
+        || saml_bytes_equal(oid, x509_oid("551d23"))
+        || saml_bytes_equal(oid, x509_oid("551d20"))
+        || saml_bytes_equal(oid, x509_oid("551d1f"))
+        || saml_bytes_equal(oid, x509_oid("2b06010505070101"))
+        || saml_bytes_equal(oid, x509_oid("551d1e"))
+        || saml_bytes_equal(oid, x509_oid("551d21"))
+        || saml_bytes_equal(oid, x509_oid("551d24"))
+        || saml_bytes_equal(oid, x509_oid("551d36"))
+        || saml_bytes_equal(oid, x509_oid("551d03"))
+}
+
+priv fn x509_parse_extensions(mut cert: X509Cert, bs: Vec<u8>, tlv: SamlDerTlv) -> str {
+    // [3] EXPLICIT Extensions ::= SEQUENCE OF Extension
+    if tlv.tag != 163 { return ("x509: extensions wrapper is refused") }
+    let wrap_r = saml_der_children(bs, tlv)
+    let wrap = match wrap_r { .Ok(v) => v, .Err(m) => return (m) }
+    if wrap.len() != 1 || wrap[0].tag != 48 {
+        return ("x509: extensions shape is refused")
+    }
+    let exts_r = saml_der_children(bs, wrap[0])
+    let exts = match exts_r { .Ok(v) => v, .Err(m) => return (m) }
+    if exts.is_empty() || exts.len() > 24 {
+        return ("x509: extension count is refused")
+    }
+    let seen = Vec.new<Vec<u8>>()
+    let i: u64 = 0
+    loop {
+        if i >= exts.len() { break }
+        if exts[i].tag != 48 { return ("x509: extension shape is refused") }
+        let parts_r = saml_der_children(bs, exts[i])
+        let parts = match parts_r { .Ok(v) => v, .Err(m) => return (m) }
+        if parts.len() < 2 || parts.len() > 3 || parts[0].tag != 6 {
+            return ("x509: extension shape is refused")
+        }
+        let oid = saml_der_content(bs, parts[0])
+        let s: u64 = 0
+        loop {
+            if s >= seen.len() { break }
+            if saml_bytes_equal(seen[s], oid) {
+                return ("x509: duplicate extension is refused")
+            }
+            s = s + 1
+        }
+        seen.push(oid.clone())
+        let critical = false
+        let value_idx: u64 = 1
+        if parts.len() == 3 {
+            if parts[1].tag != 1 { return ("x509: extension critical flag shape is refused") }
+            let flag = saml_der_content(bs, parts[1])
+            if flag.len() != 1 || (flag[0] != 0 && flag[0] != 255) {
+                return ("x509: extension critical flag is refused")
+            }
+            // DER: a default (false) critical flag must be omitted.
+            if flag[0] == 0 {
+                return ("x509: non-canonical critical flag is refused")
+            }
+            critical = true
+            value_idx = 2
+        }
+        if parts[value_idx].tag != 4 {
+            return ("x509: extension value shape is refused")
+        }
+        let value = saml_der_content(bs, parts[value_idx])
+        if saml_bytes_equal(oid, x509_oid("551d13")) {
+            // basicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT
+            // FALSE, pathLenConstraint INTEGER OPTIONAL }
+            let seq_r = saml_der_read(value, 0)
+            let seq = match seq_r { .Ok(v) => v, .Err(m) => return (m) }
+            if seq.tag != 48 || seq.next_pos != value.len() {
+                return ("x509: basicConstraints shape is refused")
+            }
+            let fields_r = saml_der_children(value, seq)
+            let fields = match fields_r { .Ok(v) => v, .Err(m) => return (m) }
+            if fields.len() > 2 {
+                return ("x509: basicConstraints shape is refused")
+            }
+            cert.has_basic_constraints = true
+            let f: u64 = 0
+            loop {
+                if f >= fields.len() { break }
+                if fields[f].tag == 1 {
+                    let flag = saml_der_content(value, fields[f])
+                    if flag.len() != 1 || (flag[0] != 0 && flag[0] != 255) {
+                        return ("x509: basicConstraints CA flag is refused")
+                    }
+                    if flag[0] == 0 {
+                        return ("x509: non-canonical CA flag is refused")
+                    }
+                    cert.is_ca = true
+                } else if fields[f].tag == 2 {
+                    let pl_r = x509_der_uint(value, fields[f], 2)
+                    let pl = match pl_r { .Ok(v) => v, .Err(m) => return (m) }
+                    cert.path_len = pl
+                } else {
+                    return ("x509: basicConstraints shape is refused")
+                }
+                f = f + 1
+            }
+            if !cert.is_ca && cert.path_len >= 0 {
+                return ("x509: pathLenConstraint without CA is refused")
+            }
+        } else if saml_bytes_equal(oid, x509_oid("551d0f")) {
+            // keyUsage ::= BIT STRING
+            let bit_r = saml_der_read(value, 0)
+            let bit = match bit_r { .Ok(v) => v, .Err(m) => return (m) }
+            if bit.tag != 3 || bit.next_pos != value.len() {
+                return ("x509: keyUsage shape is refused")
+            }
+            let content = saml_der_content(value, bit)
+            if content.len() < 2 || content.len() > 3 || content[0] > 7 {
+                return ("x509: keyUsage BIT STRING is refused")
+            }
+            let unused = content[0].to_u64()
+            let last = content[content.len() - 1]
+            if unused > 0 && last & ((1 << unused) - 1).to_u8() != 0 {
+                return ("x509: keyUsage has non-zero unused bits")
+            }
+            cert.has_key_usage = true
+            cert.ku_digital_signature = content[1] & 128 != 0
+            cert.ku_key_cert_sign = content[1] & 4 != 0
+        } else if saml_bytes_equal(oid, x509_oid("551d25")) {
+            // extKeyUsage: only anyExtendedKeyUsage is applied;
+            // a restricted EKU fails closed.
+            let seq_r = saml_der_read(value, 0)
+            let seq = match seq_r { .Ok(v) => v, .Err(m) => return (m) }
+            if seq.tag != 48 || seq.next_pos != value.len() {
+                return ("x509: extKeyUsage shape is refused")
+            }
+            let usages_r = saml_der_children(value, seq)
+            let usages = match usages_r { .Ok(v) => v, .Err(m) => return (m) }
+            if usages.is_empty() {
+                return ("x509: extKeyUsage is empty")
+            }
+            let u: u64 = 0
+            let any_eku = false
+            loop {
+                if u >= usages.len() { break }
+                if usages[u].tag != 6 {
+                    return ("x509: extKeyUsage shape is refused")
+                }
+                if saml_bytes_equal(saml_der_content(value, usages[u]),
+                    x509_oid("551d2500")) {
+                    any_eku = true
+                }
+                u = u + 1
+            }
+            if !any_eku {
+                return ("x509: restricted extKeyUsage is refused")
+            }
+        } else if saml_bytes_equal(oid, x509_oid("2b0601040182e51c010104")) {
+            // id-fido-gen-ce-aaguid: extnValue wraps a DER OCTET
+            // STRING holding the 16-byte AAGUID.
+            let oct_r = saml_der_read(value, 0)
+            let oct = match oct_r { .Ok(v) => v, .Err(m) => return (m) }
+            if oct.tag != 4 || oct.next_pos != value.len()
+                || oct.content_len != 16 {
+                return ("x509: AAGUID extension shape is refused")
+            }
+            cert.has_aaguid_ext = true
+            cert.aaguid_ext = saml_der_content(value, oct)
+        } else if x509_known_noncritical(oid) {
+            if critical {
+                return ("x509: critical extension this package does not enforce is refused")
+            }
+        } else {
+            if critical {
+                return ("x509: unknown critical extension is refused")
+            }
+        }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn x509_parse(der: Vec<u8>) -> Result<X509Cert, str> {
+    if der.is_empty() || der.len() > 16384 {
+        return .Err("x509: certificate size is out of range")
+    }
+    let top_r = saml_der_read(der, 0)
+    let top = match top_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if top.tag != 48 || top.next_pos != der.len() {
+        return .Err("x509: certificate shape is refused")
+    }
+    let parts_r = saml_der_children(der, top)
+    let parts = match parts_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if parts.len() != 3 || parts[0].tag != 48 || parts[1].tag != 48
+        || parts[2].tag != 3 {
+        return .Err("x509: certificate shape is refused")
+    }
+    let cert = x509_blank()
+    cert.raw = der.clone()
+    cert.tbs_raw = bytes_slice(der, parts[0].start, parts[0].next_pos)
+    // Outer signature algorithm, params per family.
+    let outer_r = x509_alg_oid(der, parts[1], "any")
+    let outer_oid = match outer_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let alg = x509_sig_alg(outer_oid)
+    if alg.is_empty() {
+        return .Err("x509: signature algorithm is refused")
+    }
+    let params = if alg.starts_with("rsa:") { "null" } else { "absent" }
+    let checked_r = x509_alg_oid(der, parts[1], params)
+    match checked_r { .Ok(_) => 0u64, .Err(m) => return .Err(m) }
+    cert.sig_alg_oid = outer_oid
+    let sig_bit = saml_der_content(der, parts[2])
+    if sig_bit.len() < 2 || sig_bit[0] != 0 {
+        return .Err("x509: signature BIT STRING is refused")
+    }
+    cert.signature = bytes_slice(sig_bit, 1, sig_bit.len())
+    let tbs_r = saml_der_children(der, parts[0])
+    let tbs = match tbs_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    // [0] version, serial, signature, issuer, validity, subject,
+    // spki, [1]/[2] unique ids, [3] extensions.
+    if tbs.len() < 7 || tbs[0].tag != 160 {
+        return .Err("x509: only version 3 certificates are accepted")
+    }
+    let ver_wrap_r = saml_der_children(der, tbs[0])
+    let ver_wrap = match ver_wrap_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if ver_wrap.len() != 1 {
+        return .Err("x509: version shape is refused")
+    }
+    let ver_r = x509_der_uint(der, ver_wrap[0], 1)
+    let version = match ver_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if version != 2 {
+        return .Err("x509: only version 3 certificates are accepted")
+    }
+    if tbs[1].tag != 2 { return .Err("x509: serial shape is refused") }
+    let serial_content = saml_der_content(der, tbs[1])
+    if serial_content.is_empty() || serial_content[0] >= 128
+        || (serial_content.len() > 1 && serial_content[0] == 0
+            && serial_content[1] < 128) {
+        return .Err("x509: serial integer is refused")
+    }
+    let serial_nonzero = false
+    let si: u64 = 0
+    loop {
+        if si >= serial_content.len() { break }
+        if serial_content[si] != 0 { serial_nonzero = true }
+        si = si + 1
+    }
+    if !serial_nonzero { return .Err("x509: zero serial is refused") }
+    if serial_content.len() > 20
+        && !(serial_content.len() == 21 && serial_content[0] == 0) {
+        return .Err("x509: serial is too long")
+    }
+    // Inner signature algorithm must equal the outer one exactly.
+    let inner_raw = bytes_slice(der, tbs[2].start, tbs[2].next_pos)
+    let outer_raw = bytes_slice(der, parts[1].start, parts[1].next_pos)
+    if !saml_bytes_equal(inner_raw, outer_raw) {
+        return .Err("x509: inner and outer signature algorithms differ")
+    }
+    cert.issuer_raw = bytes_slice(der, tbs[3].start, tbs[3].next_pos)
+    let issuer_e = x509_parse_name(mut cert, der, tbs[3], false)
+    if !issuer_e.is_empty() { return .Err(issuer_e) }
+    if tbs[4].tag != 48 { return .Err("x509: validity shape is refused") }
+    let validity_r = saml_der_children(der, tbs[4])
+    let validity = match validity_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if validity.len() != 2 {
+        return .Err("x509: validity shape is refused")
+    }
+    let nb_r = x509_parse_time(der, validity[0])
+    cert.not_before = match nb_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let na_r = x509_parse_time(der, validity[1])
+    cert.not_after = match na_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if cert.not_after <= cert.not_before {
+        return .Err("x509: validity window is empty")
+    }
+    cert.subject_raw = bytes_slice(der, tbs[5].start, tbs[5].next_pos)
+    let subject_e = x509_parse_name(mut cert, der, tbs[5], true)
+    if !subject_e.is_empty() { return .Err(subject_e) }
+    let spki_e = x509_parse_spki(mut cert, der, tbs[6])
+    if !spki_e.is_empty() { return .Err(spki_e) }
+    let idx: u64 = 7
+    loop {
+        if idx >= tbs.len() { break }
+        let tag = tbs[idx].tag
+        if tag == 129 || tag == 130 {
+            // issuer/subject unique ids: primitive [1]/[2] BIT
+            // STRING content; accepted, never used for trust.
+            if tbs[idx].content_len == 0 {
+                return .Err("x509: unique id shape is refused")
+            }
+        } else if tag == 163 {
+            if idx != tbs.len() - 1 {
+                return .Err("x509: extensions must be the last field")
+            }
+            let ext_e = x509_parse_extensions(mut cert, der, tbs[idx])
+            if !ext_e.is_empty() { return .Err(ext_e) }
+        } else {
+            return .Err("x509: unexpected TBSCertificate field is refused")
+        }
+        idx = idx + 1
+    }
+    .Ok(cert)
+}
+
+priv fn x509_verify_signature(issuer: X509Cert, cert: X509Cert) -> bool {
+    let alg = x509_sig_alg(cert.sig_alg_oid)
+    if alg.starts_with("rsa:") {
+        if issuer.key_kind != "rsa" { return false }
+        let hash = if alg == "rsa:SHA-256" { "SHA-256" }
+            else if alg == "rsa:SHA-384" { "SHA-384" } else { "SHA-512" }
+        return rsa_pkcs1_v15_verify(issuer.key_modulus,
+            issuer.key_exponent, hash, cert.tbs_raw, cert.signature)
+    }
+    if alg.starts_with("ec:") {
+        if issuer.key_kind != "ec" { return false }
+        let hash = if alg == "ec:SHA-256" { "SHA-256" }
+            else if alg == "ec:SHA-384" { "SHA-384" } else { "SHA-512" }
+        let coord = if issuer.key_curve == "P-256" { 32 }
+            else if issuer.key_curve == "P-384" { 48 } else { 66 }
+        let raw_r = ecdsa_der_to_raw(cert.signature, coord)
+        let raw = match raw_r { .Ok(v) => v, .Err(_) => return false }
+        return ecdsa_verify(issuer.key_curve, issuer.key_x, issuer.key_y,
+            hash, cert.tbs_raw, raw)
+    }
+    if alg == "ed25519:" {
+        if issuer.key_kind != "ed25519" { return false }
+        return ed25519_verify(issuer.key_x, cert.tbs_raw, cert.signature)
+    }
+    false
+}
+
+priv fn x509_valid_at(cert: X509Cert, now: i64) -> bool {
+    now >= cert.not_before && now <= cert.not_after
+}
+
+priv fn x509_issuer_ok(issuer: X509Cert, now: i64, ca_below: i64) -> str {
+    if !issuer.is_ca || !issuer.has_basic_constraints {
+        return "x509: issuer is not a CA"
+    }
+    if issuer.has_key_usage && !issuer.ku_key_cert_sign {
+        return "x509: issuer keyUsage lacks keyCertSign"
+    }
+    if !x509_valid_at(issuer, now) {
+        return "x509: issuer certificate is not valid at this time"
+    }
+    if issuer.path_len >= 0 && ca_below > issuer.path_len {
+        return "x509: pathLenConstraint is exceeded"
+    }
+    ""
+}
+
+// Validates chain_der (leaf first, then intermediates in order)
+// up to one of trust_anchor_ders. Returns the parsed leaf on
+// success so attestation code can apply leaf policy; every
+// presented certificate must be part of the one chain - extra,
+// unordered, or duplicate certificates are refused.
+priv fn x509_validate_chain(chain_der: Vec<Vec<u8>>, trust_anchor_ders: Vec<Vec<u8>>, now: i64) -> Result<X509Cert, str> {
+    if chain_der.is_empty() || chain_der.len() > 8 {
+        return .Err("x509: chain length is out of range")
+    }
+    if trust_anchor_ders.is_empty() || trust_anchor_ders.len() > 32 {
+        return .Err("x509: trust anchors are required")
+    }
+    if now <= 0 { return .Err("x509: validation time is refused") }
+    let chain = Vec.new<X509Cert>()
+    let i: u64 = 0
+    loop {
+        if i >= chain_der.len() { break }
+        let parsed_r = x509_parse(chain_der[i])
+        let parsed = match parsed_r {
+            .Ok(v) => v, .Err(m) => return .Err(m),
+        }
+        let j: u64 = 0
+        loop {
+            if j >= chain.len() { break }
+            if saml_bytes_equal(chain[j].raw, parsed.raw) {
+                return .Err("x509: duplicate certificate in chain is refused")
+            }
+            j = j + 1
+        }
+        chain.push(parsed)
+        i = i + 1
+    }
+    let leaf = chain[0]
+    if !x509_valid_at(leaf, now) {
+        return .Err("x509: leaf certificate is not valid at this time")
+    }
+    // Walk leaf -> ... -> last intermediate, each signed by next.
+    let pos: u64 = 0
+    loop {
+        if pos + 1 >= chain.len() { break }
+        let current = chain[pos]
+        let issuer = chain[pos + 1]
+        if !saml_bytes_equal(current.issuer_raw, issuer.subject_raw) {
+            return .Err("x509: chain is not in issuer order")
+        }
+        // CA certificates strictly below this issuer: the
+        // intermediates between leaf and issuer.
+        let ca_below = pos.to_i64()
+        let e = x509_issuer_ok(issuer, now, ca_below)
+        if !e.is_empty() { return .Err(e) }
+        if !x509_verify_signature(issuer, current) {
+            return .Err("x509: certificate signature does not verify")
+        }
+        pos = pos + 1
+    }
+    // Final presented certificate must be issued by a pinned
+    // anchor. The anchor is parsed and held to the same CA,
+    // keyUsage, validity, and pathLen rules; a self-signed
+    // anchor additionally has its own signature verified.
+    let last = chain[chain.len() - 1]
+    let a: u64 = 0
+    loop {
+        if a >= trust_anchor_ders.len() { break }
+        let anchor_r = x509_parse(trust_anchor_ders[a])
+        let anchor = match anchor_r {
+            .Ok(v) => v, .Err(m) => return .Err(m),
+        }
+        if saml_bytes_equal(last.issuer_raw, anchor.subject_raw) {
+            let ca_below = (chain.len() - 1).to_i64()
+            let e = x509_issuer_ok(anchor, now, ca_below)
+            if !e.is_empty() { return .Err(e) }
+            if !x509_verify_signature(anchor, last) {
+                return .Err("x509: certificate signature does not verify")
+            }
+            if saml_bytes_equal(anchor.issuer_raw, anchor.subject_raw)
+                && !x509_verify_signature(anchor, anchor) {
+                return .Err("x509: trust anchor self-signature does not verify")
+            }
+            return .Ok(leaf.clone())
+        }
+        a = a + 1
+    }
+    .Err("x509: chain does not terminate at a trust anchor")
+}
+
+// Public chain check for callers pinning their own anchors:
+// chain_der is leaf-first, trust_anchor_ders are DER roots (or
+// pinned intermediates) from trusted configuration, never from
+// the peer. Returns the number of presented certificates.
+pub fn verify_x509_certificate_chain(chain_der: Vec<Vec<u8>>, trust_anchor_ders: Vec<Vec<u8>>, now: i64) -> Result<i64, str> {
+    let r = x509_validate_chain(chain_der, trust_anchor_ders, now)
+    match r {
+        .Ok(_) => .Ok(chain_der.len().to_i64()),
+        .Err(m) => .Err(m),
+    }
+}
