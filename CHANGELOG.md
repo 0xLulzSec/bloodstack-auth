@@ -5,6 +5,28 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## Unreleased
 
+- **SAML expansion.** `InclusiveNamespaces` PrefixList is now
+  honoured on both the CanonicalizationMethod and the
+  exclusive-c14n Transform (malformed lists refused by name).
+  The pinned IdP key can be extracted from trusted metadata as
+  a SubjectPublicKeyInfo or X.509 certificate
+  (`saml_idp_key_from_spki_b64` /
+  `saml_idp_key_from_certificate_b64`, RSA and EC
+  P-256/P-384/P-521, strict DER, policy floor enforced; no
+  chain validation, KeyInfo in the message still ignored), and
+  weak/malformed hand-built pinned keys are refused at
+  verification time. Anti-wrapping: duplicate or malformed `ID`
+  attributes anywhere, a second Assertion or an
+  EncryptedAssertion at any depth, and unknown wrapper elements
+  (Extensions, Advice, ...) are refused. Conditions/@NotBefore
+  and SubjectConfirmationData/@InResponseTo may be omitted
+  (both optional in SAML 2.0; NotOnOrAfter, Destination,
+  Recipient, and the Response InResponseTo remain required and
+  exact). New `verify_saml_response_*_replay` entry points fold
+  the assertion replay cache into verification (entry expiry
+  NotOnOrAfter + clock skew, malformed caches fail closed), so
+  one-time use cannot be forgotten.
+
 - **Audit hardening, second pass (tickets 01-20).** Ed25519
   points are now checked on-curve and in the prime-order
   subgroup ([L]P = identity), not only against a blacklist.
@@ -31,6 +53,13 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   RP IDs and unknown extensions, and examples no longer print
   authorization URLs or session cookies.
 
+## [0.5.1] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
+## [0.5.0] - 2027-01-01
 
 - **Audit hardening.** Ed25519 point validation now refuses all
   small-order encodings (including the four order-8 points; the

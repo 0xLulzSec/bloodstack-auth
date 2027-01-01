@@ -57,10 +57,16 @@ SHA-256, HMAC, and Ed25519 only.
   InResponseTo, Recipient, audience, conditions window, status), and
   XML Signature verification (`verify_saml_response_signed`) of an
   enveloped signature on the Assertion, the Response, or both,
-  against an IdP public key the caller pins from trusted metadata:
-  exclusive canonicalization, one Reference to the signed element's
-  own ID, SHA-256/384/512 digests, and rsa-sha256/384/512 or
-  ecdsa-sha256/384/512 signature methods.
+  against an IdP public key the caller pins from trusted metadata
+  (raw components, or extracted from a pinned SubjectPublicKeyInfo
+  / X.509 certificate via `saml_idp_key_from_spki_b64` /
+  `saml_idp_key_from_certificate_b64`): exclusive canonicalization
+  with `InclusiveNamespaces` PrefixList honoured, one Reference to
+  the signed element's own ID, SHA-256/384/512 digests, and
+  rsa-sha256/384/512 or ecdsa-sha256/384/512 signature methods.
+  The `verify_saml_response_*_replay` entry points fold the
+  assertion replay cache into verification so one-time use cannot
+  be forgotten.
 - **CSRF defense.** Synchronizer tokens bound to the session id with
   their own expiry, a double-submit comparison, exact Origin checking,
   and Fetch Metadata (`Sec-Fetch-Site`) checking.
@@ -176,11 +182,16 @@ response against the IdP key pinned from its metadata (never a key
 taken from the message itself):
 
 ```blood
-let idp_key = bloodstack_auth.saml_idp_key_rsa(idp_modulus, idp_exponent)
-// or bloodstack_auth.saml_idp_key_ec("P-256", idp_x, idp_y)
-let response = bloodstack_auth.verify_saml_response_post_signed_relay(
-    saml_response_field, relay_state_field, sp, idp, idp_key, pending, now, 60)?
-// response.name_id, response.session_index, response.attributes
+let idp_key = bloodstack_auth.saml_idp_key_from_certificate_b64(
+    idp_certificate_b64_from_metadata)?
+// or saml_idp_key_from_spki_b64(...), saml_idp_key_rsa(modulus,
+// exponent), saml_idp_key_ec("P-256", x, y)
+let verified = bloodstack_auth.verify_saml_response_post_signed_relay_replay(
+    saml_response_field, relay_state_field, sp, idp, idp_key, pending,
+    replay_cache, now, 60)?
+// verified.response.name_id / .session_index / .attributes;
+// persist verified.replay_cache atomically with session creation
+// and with consuming the pending request.
 ```
 
 ## Security properties
@@ -293,15 +304,27 @@ let response = bloodstack_auth.verify_saml_response_post_signed_relay(
   and entities beyond the five predefined ones plus numeric character
   references, so entity expansion has no foothold. Every element the
   profile reads must be in its SAML namespace URI. Exactly one
-  assertion is accepted, encrypted assertions are refused, every
-  Signature present must verify, and a Signature anywhere except as
-  a direct child of Response or Assertion is refused
-  (signature-wrapping defense). KeyInfo in the message is ignored.
-  Signature verification runs before the profile checks, every
-  `AudienceRestriction` must name this SP, an unsolicited response
-  (empty pending request id) is refused, duplicate attribute names
-  are refused, and the RelayState returned with the response is
-  compared against the pending record.
+  assertion is accepted anywhere in the document (a second one
+  nested in a wrapper or in KeyInfo is refused), encrypted
+  assertions are refused at any depth, duplicate or malformed
+  `ID` attributes anywhere are refused, unknown wrapper elements
+  around the profile elements (Extensions, Advice, ...) are
+  refused rather than ignored, every Signature present must
+  verify, and a Signature anywhere except as a direct child of
+  Response or Assertion is refused (signature-wrapping defense).
+  KeyInfo in the message is ignored. Signature verification runs
+  before the profile checks, every `AudienceRestriction` must
+  name this SP, Destination and Recipient must equal the ACS URL
+  exactly, the Response `InResponseTo` must name the pending
+  request (the bearer SubjectConfirmationData one must too when
+  present), Conditions must cover now with a bounded window
+  (`NotBefore` may be omitted, `NotOnOrAfter` may not), an
+  unsolicited response (empty pending request id) is refused,
+  duplicate attribute names are refused, and the RelayState
+  returned with the response is compared against the pending
+  record. The integrated replay entry points record the
+  response/assertion IDs until `NotOnOrAfter` plus clock skew
+  and refuse a second presentation.
 
 ## Limits, stated plainly
 
@@ -325,7 +348,7 @@ let response = bloodstack_auth.verify_saml_response_post_signed_relay(
   not constant-time. That is acceptable for verifying public keys,
   signatures, and messages, which is all it does; there is no
   signing or private-key operation. RSA keys are accepted from 2048
-  to 4096 bits with an odd exponent of at most 64 bits; PS256-family
+  to 4096 bits with an odd exponent of at most 32 bits; PS256-family
   (RSA-PSS) and Ed448 tokens are refused.
 - **WebAuthn attestation beyond `none` and `packed`
   self-attestation fails closed.** Packed with an x5c chain, tpm,
@@ -339,17 +362,21 @@ let response = bloodstack_auth.verify_saml_response_post_signed_relay(
   not been tested against a real browser or hardware authenticator;
   its fixtures are generated vectors pinned in the test suite.
 - **SAML signature shape is deliberately narrow.** Enveloped
-  signatures with exclusive canonicalization only: inclusive c14n,
-  XPath/XSLT transforms, InclusiveNamespaces prefix lists, multiple
-  References, detached signatures, and SHA-1 are refused. The IdP
-  key must be pinned by the caller from trusted metadata; there is
-  no X.509 chain validation and KeyInfo is ignored. Encrypted
-  assertions, IdP-initiated (unsolicited) responses, and the
-  HTTP-Redirect binding (raw DEFLATE) are not supported;
-  AuthnRequests use HTTP-POST. `verify_saml_response` without a
-  pinned key still fails closed by design. Not yet tested against a
-  live IdP; fixtures are generated signed documents, including a
-  pretty-printed one, cross-checked against an independent
+  signatures with exclusive canonicalization only (including
+  `InclusiveNamespaces` PrefixList): inclusive c14n, XPath/XSLT
+  transforms, multiple References, detached signatures, and SHA-1
+  are refused. The IdP key must be pinned by the caller from
+  trusted metadata; a pinned certificate is only a key-extraction
+  anchor, there is no X.509 chain/expiry/name validation, and
+  KeyInfo in the message is ignored. Encrypted assertions,
+  IdP-initiated (unsolicited) responses, and the HTTP-Redirect
+  binding (raw DEFLATE) are not supported; AuthnRequests use
+  HTTP-POST. Unknown wrapper elements (Extensions, Advice) and
+  conditions other than AudienceRestriction are refused.
+  `verify_saml_response` without a pinned key still fails closed
+  by design. Not yet tested against a live IdP; fixtures are
+  generated signed documents, including pretty-printed and
+  InclusiveNamespaces ones, cross-checked against an independent
   canonicalization implementation.
 - **Unaudited.** This package and the standard library crypto it
   builds on have not had an independent security audit. Review the

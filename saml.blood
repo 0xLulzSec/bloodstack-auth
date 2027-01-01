@@ -13,15 +13,26 @@ namespace bloodstack_auth
 //
 // Signature scope, stated plainly: enveloped signatures with
 // exclusive canonicalization (with or without comments; comments
-// are refused by the parser anyway) and rsa-sha256/384/512 or
+// are refused by the parser anyway), InclusiveNamespaces
+// PrefixList honoured on both the CanonicalizationMethod and the
+// exclusive-c14n Transform, and rsa-sha256/384/512 or
 // ecdsa-sha256/384/512, one Reference to the signed element's own
 // ID, SHA-256/384/512 digests. The IdP key is pinned by the
-// caller from trusted metadata: KeyInfo in the message, including
-// any X.509 certificate, is ignored and never trusted, and there
-// is no certificate-chain validation. Inclusive canonicalization,
-// XPath/XSLT transforms, InclusiveNamespaces prefix lists,
-// multiple references, and signatures anywhere except as a direct
-// child of Response or Assertion are refused. That shape covers
+// caller from trusted metadata, as raw RSA/EC components or
+// extracted from a pinned SubjectPublicKeyInfo / X.509
+// certificate (saml_idp_key_from_spki_b64 /
+// saml_idp_key_from_certificate_b64; pin extraction only, no
+// chain validation): KeyInfo in the message, including any
+// X.509 certificate, is ignored and never trusted. Inclusive
+// canonicalization, XPath/XSLT transforms, multiple references,
+// duplicate ID attributes anywhere in the document, a second
+// Assertion anywhere (not only as a direct child), unknown
+// wrapper elements around the profile elements, and signatures
+// anywhere except as a direct child of Response or Assertion are
+// refused (signature-wrapping defence). The
+// verify_saml_response_signed_replay* entry points additionally
+// fold the assertion replay cache into verification, so one-time
+// use cannot be forgotten by the caller. That shape covers
 // mainstream IdPs; anything outside it fails closed.
 //
 // The HTTP-Redirect binding is not generated: it needs raw
@@ -1070,6 +1081,92 @@ priv fn saml_leaf_text(parent: XmlNode, local_name: str, required: bool, expecte
     .Ok(xml_trim(node.text))
 }
 
+// Anti-wrapping document scan: every ID attribute in the
+// document (any element, any depth) must be a well-formed,
+// unique identifier, exactly one Assertion element may exist
+// anywhere in the tree (a second one nested in a wrapper, in
+// KeyInfo, or in Advice is the classic wrapping shape), and no
+// EncryptedAssertion may hide at any depth. Returns "" or the
+// refusal. The direct-child profile parse below then reads the
+// one assertion this scan proved unique.
+priv fn saml_id_value_error(id: str) -> str {
+    if id.len() < 1 || id.len() > 128 {
+        return "saml: ID attribute length is out of range"
+    }
+    let first = id.byte(0)
+    let first_ok = (first >= 65 && first <= 90)
+        || (first >= 97 && first <= 122) || first == 95
+    if !first_ok {
+        return "saml: ID attribute must start with a letter or underscore"
+    }
+    let i: u64 = 1
+    loop {
+        if i >= id.len() { break }
+        let b = id.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
+        if !ok { return "saml: ID attribute contains a refused character" }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn saml_document_scan(node: XmlNode, mut ids: Vec<str>, mut assertions: Vec<u64>) -> str {
+    if node.local_name == "EncryptedAssertion" {
+        return "saml: encrypted assertions cannot be processed by this package"
+    }
+    // Local name only, any namespace: a foreign-namespace
+    // "Assertion" nested in KeyInfo/StatusDetail must not be
+    // readable as the assertion by a local-name consumer.
+    if node.local_name == "Assertion" {
+        assertions[0] = assertions[0] + 1
+        if assertions[0] > 1 {
+            return "saml: more than one Assertion element in the document"
+        }
+    }
+    // Every ID-like attribute (ID, Id, id, xml:id, foo:ID):
+    // Reference URI resolution in other consumers may honour
+    // any of these spellings, so all of them share one
+    // uniqueness and format rule.
+    let ai: u64 = 0
+    loop {
+        if ai >= node.attr_keys.len() { break }
+        let local = xml_local_name(node.attr_keys[ai])
+        if local == "ID" || local == "Id" || local == "id" {
+            let value = node.attr_values[ai].clone()
+            let e = saml_id_value_error(value)
+            if !e.is_empty() { return e }
+            if ids.contains(value) {
+                return "saml: duplicate ID attribute ${value} in the document"
+            }
+            ids.push(value)
+            if ids.len() > 512 {
+                return "saml: too many ID attributes in the document"
+            }
+        }
+        ai = ai + 1
+    }
+    for child in node.children {
+        let e = saml_document_scan(child, mut ids, mut assertions)
+        if !e.is_empty() { return e }
+    }
+    ""
+}
+
+// Child-element allowlist for one profile element: an unknown
+// wrapper (Extensions, Advice, a second Status, ...) is refused
+// rather than ignored, so this parser and a recursive consumer
+// can never read different assertions from one document.
+// Signature is allowed only where the caller lists it.
+priv fn saml_children_allowlist(node: XmlNode, allowed: Vec<str>) -> str {
+    for child in node.children {
+        if !allowed.contains(child.local_name) {
+            return "saml: ${child.local_name} element is refused inside ${node.local_name}"
+        }
+    }
+    ""
+}
+
 // Structural parse only, including namespace URI binding for
 // every element read. The result is unverified data: no signature
 // has been checked, so nothing in it may be trusted for
@@ -1083,6 +1180,14 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     if root.local_name != "Response" {
         return .Err("saml: root element must be Response")
     }
+    let scan_ids = Vec.new<str>()
+    let scan_assertions = Vec.new<u64>()
+    scan_assertions.push(0)
+    let scan_e = saml_document_scan(root, mut scan_ids, mut scan_assertions)
+    if !scan_e.is_empty() { return .Err(scan_e) }
+    let root_children_e = saml_children_allowlist(root,
+        ["Issuer", "Signature", "Status", "Assertion"])
+    if !root_children_e.is_empty() { return .Err(root_children_e) }
     let root_ns_e = xml_ns_error(root, SAML_PROTOCOL_NS)
     if !root_ns_e.is_empty() { return .Err(root_ns_e) }
     let version = xml_opt_attr(root, "Version")
@@ -1099,6 +1204,9 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     let status = status_found ?? root
     let status_ns_e = xml_ns_error(status, SAML_PROTOCOL_NS)
     if !status_ns_e.is_empty() { return .Err(status_ns_e) }
+    let status_children_e = saml_children_allowlist(status,
+        ["StatusCode", "StatusMessage", "StatusDetail"])
+    if !status_children_e.is_empty() { return .Err(status_children_e) }
     let code_r = xml_one_child(status, "StatusCode", true)
     let code_found = match code_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let code_node = code_found ?? status
@@ -1113,14 +1221,17 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
         let sub_node = sub_found ?? code_node
         sub_status_code = xml_opt_attr(sub_node, "Value")
     }
-    if !xml_children_named(root, "EncryptedAssertion").is_empty() {
-        return .Err("saml: encrypted assertions cannot be processed by this package")
-    }
     let assertion_r = xml_one_child(root, "Assertion", true)
     let assertion_found = match assertion_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let assertion = assertion_found ?? root
     let assertion_ns_e = xml_ns_error(assertion, SAML_ASSERTION_NS)
     if !assertion_ns_e.is_empty() { return .Err(assertion_ns_e) }
+    let assertion_children_e = saml_children_allowlist(assertion,
+        ["Issuer", "Signature", "Subject", "Conditions",
+            "AuthnStatement", "AttributeStatement"])
+    if !assertion_children_e.is_empty() {
+        return .Err(assertion_children_e)
+    }
     let assertion_version = xml_opt_attr(assertion, "Version")
     if assertion_version != "2.0" {
         return .Err("saml: assertion Version must be 2.0")
@@ -1144,6 +1255,9 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     let subject = subject_found ?? assertion
     let subject_ns_e = xml_ns_error(subject, SAML_ASSERTION_NS)
     if !subject_ns_e.is_empty() { return .Err(subject_ns_e) }
+    let subject_children_e = saml_children_allowlist(subject,
+        ["NameID", "SubjectConfirmation"])
+    if !subject_children_e.is_empty() { return .Err(subject_children_e) }
     let name_id_r = saml_leaf_text(subject, "NameID", true, SAML_ASSERTION_NS)
     let name_id = match name_id_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     if name_id.is_empty() || name_id.len() > 1024 {
@@ -1160,6 +1274,11 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     let confirmation = confirmation_found ?? subject
     let confirmation_ns_e = xml_ns_error(confirmation, SAML_ASSERTION_NS)
     if !confirmation_ns_e.is_empty() { return .Err(confirmation_ns_e) }
+    let confirmation_children_e = saml_children_allowlist(
+        confirmation, ["SubjectConfirmationData"])
+    if !confirmation_children_e.is_empty() {
+        return .Err(confirmation_children_e)
+    }
     let method = xml_opt_attr(confirmation, "Method")
     if method != "urn:oasis:names:tc:SAML:2.0:cm:bearer" {
         return .Err("saml: subject confirmation method must be bearer")
@@ -1169,6 +1288,9 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     let scd = scd_found ?? confirmation
     let scd_ns_e = xml_ns_error(scd, SAML_ASSERTION_NS)
     if !scd_ns_e.is_empty() { return .Err(scd_ns_e) }
+    if !scd.children.is_empty() {
+        return .Err("saml: SubjectConfirmationData must hold no elements")
+    }
     let recipient_r = xml_req_attr(scd, "Recipient")
     let recipient = match recipient_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let subject_noa_r = xml_time_attr(scd, "NotOnOrAfter", true)
@@ -1186,7 +1308,12 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     let conditions = conditions_found ?? assertion
     let conditions_ns_e = xml_ns_error(conditions, SAML_ASSERTION_NS)
     if !conditions_ns_e.is_empty() { return .Err(conditions_ns_e) }
-    let cond_nb_r = xml_time_attr(conditions, "NotBefore", true)
+    // Conditions/@NotBefore is optional in SAML 2.0 and many
+    // IdPs omit it: absent is recorded as 0 and the profile
+    // checks bound the window by IssueInstant freshness instead.
+    // NotOnOrAfter stays required: without an expiry bound the
+    // assertion (and its replay-cache entry) would never die.
+    let cond_nb_r = xml_time_attr(conditions, "NotBefore", false)
     let conditions_not_before = match cond_nb_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
@@ -1196,7 +1323,8 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    if conditions_not_on_or_after <= conditions_not_before {
+    if conditions_not_before > 0
+        && conditions_not_on_or_after <= conditions_not_before {
         return .Err("saml: conditions window is empty")
     }
     let audiences = Vec.new<str>()
@@ -1242,6 +1370,9 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     let authn = authn_found ?? assertion
     let authn_ns_e = xml_ns_error(authn, SAML_ASSERTION_NS)
     if !authn_ns_e.is_empty() { return .Err(authn_ns_e) }
+    let authn_children_e = saml_children_allowlist(authn,
+        ["SubjectLocality", "AuthnContext"])
+    if !authn_children_e.is_empty() { return .Err(authn_children_e) }
     let authn_instant_r = xml_time_attr(authn, "AuthnInstant", true)
     let authn_instant = match authn_instant_r {
         .Ok(v) => v,
@@ -1421,8 +1552,15 @@ priv fn saml_profile_checks(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, pend
     if response.destination != sp.acs_url {
         return .Err("saml: Destination does not match the ACS url")
     }
+    // The Response InResponseTo must name the pending request
+    // exactly (SP-initiated flow only). The bearer
+    // SubjectConfirmationData InResponseTo is optional in
+    // SAML 2.0 and some IdPs omit it; when present it must
+    // match too, so a transplanted assertion bound to another
+    // request is refused even inside a matching Response.
     if response.in_response_to != pending.request_id
-        || response.subject_in_response_to != pending.request_id {
+        || (!response.subject_in_response_to.is_empty()
+            && response.subject_in_response_to != pending.request_id) {
         return .Err("saml: InResponseTo does not match the pending request")
     }
     if response.recipient != sp.acs_url {
@@ -1440,7 +1578,8 @@ priv fn saml_profile_checks(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, pend
             return .Err("saml: audience does not include this SP")
         }
     }
-    if now + skew_seconds < response.conditions_not_before
+    if (response.conditions_not_before > 0
+            && now + skew_seconds < response.conditions_not_before)
         || now - skew_seconds >= response.conditions_not_on_or_after {
         return .Err("saml: assertion conditions window does not cover now")
     }
@@ -1478,15 +1617,24 @@ priv fn saml_profile_checks(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, pend
         || now - skew_seconds - 3600 > response.assertion_issue_instant {
         return .Err("saml: IssueInstant is not fresh")
     }
-    if response.conditions_not_on_or_after
-            - response.conditions_not_before > 3600 {
+    // Window length cap: with NotBefore absent the assertion
+    // IssueInstant (already freshness-checked above) is the
+    // effective window start, so an omitted NotBefore cannot
+    // smuggle an unbounded validity window.
+    let conditions_start = if response.conditions_not_before > 0 {
+        response.conditions_not_before
+    } else {
+        response.assertion_issue_instant
+    }
+    if response.conditions_not_on_or_after - conditions_start > 3600
+        || response.conditions_not_on_or_after <= conditions_start {
         return .Err("saml: conditions window is too long")
     }
     if response.session_not_on_or_after > 0
         && now - skew_seconds >= response.session_not_on_or_after {
         return .Err("saml: session has expired")
     }
-    if response.authn_instant < response.conditions_not_before - 28800 {
+    if response.authn_instant < conditions_start - 28800 {
         return .Err("saml: AuthnInstant is too old")
     }
     if !response.response_signature_present
@@ -1523,15 +1671,24 @@ pub fn saml_replay_cache_new() -> SamlReplayCache {
     SamlReplayCache { ids: Vec.new<str>(), expires_at: Vec.new<i64>() }
 }
 
-pub fn saml_replay_check(cache: SamlReplayCache, response: SamlResponse, now: i64) -> Result<SamlReplayCache, str> {
+// Core replay check with an explicit entry expiry. The
+// integrated verify_*_replay entry points pass
+// Conditions/@NotOnOrAfter + clock skew, because the profile
+// checks accept a response until skew seconds past
+// NotOnOrAfter and the cache entry must outlive that whole
+// acceptance window; pruning at NotOnOrAfter alone would
+// reopen replay inside the skew window.
+priv fn saml_replay_check_until(cache: SamlReplayCache, response: SamlResponse, now: i64, entry_expires_at: i64) -> Result<SamlReplayCache, str> {
     let e = now_error(now)
     if !e.is_empty() { return .Err(e) }
     if cache.ids.len() != cache.expires_at.len()
         || cache.ids.len() > 4096 {
         return .Err("saml: replay cache is malformed")
     }
-    if response.id.is_empty() || response.assertion_id.is_empty()
-        || response.conditions_not_on_or_after <= now {
+    if !saml_id_value_error(response.id).is_empty()
+        || !saml_id_value_error(response.assertion_id).is_empty()
+        || response.id == response.assertion_id
+        || entry_expires_at <= now {
         return .Err("saml: response cannot be replay-checked")
     }
     let out = SamlReplayCache {
@@ -1541,6 +1698,14 @@ pub fn saml_replay_check(cache: SamlReplayCache, response: SamlResponse, now: i6
     loop {
         if i >= cache.ids.len() { break }
         if cache.expires_at[i] > now {
+            // A live cache entry that is malformed or duplicated
+            // means the caller's store was corrupted or merged
+            // from two writers; fail closed instead of guessing
+            // which entries are real.
+            if !saml_id_value_error(cache.ids[i]).is_empty()
+                || out.ids.contains(cache.ids[i]) {
+                return .Err("saml: replay cache is malformed")
+            }
             if cache.ids[i] == response.id
                 || cache.ids[i] == response.assertion_id {
                 return .Err("saml: assertion replay refused")
@@ -1554,10 +1719,27 @@ pub fn saml_replay_check(cache: SamlReplayCache, response: SamlResponse, now: i6
         return .Err("saml: replay cache is full")
     }
     out.ids.push(response.id.clone())
-    out.expires_at.push(response.conditions_not_on_or_after)
+    out.expires_at.push(entry_expires_at)
     out.ids.push(response.assertion_id.clone())
-    out.expires_at.push(response.conditions_not_on_or_after)
+    out.expires_at.push(entry_expires_at)
     .Ok(out)
+}
+
+pub fn saml_replay_check(cache: SamlReplayCache, response: SamlResponse, now: i64) -> Result<SamlReplayCache, str> {
+    if response.conditions_not_on_or_after <= now {
+        return .Err("saml: response cannot be replay-checked")
+    }
+    saml_replay_check_until(cache, response, now,
+        response.conditions_not_on_or_after)
+}
+
+// Result of an integrated verify-plus-replay call: the verified
+// response and the replay cache the caller must persist
+// atomically with session creation (and with consuming the
+// pending request) before trusting the sign-in.
+pub struct SamlVerifiedResponse {
+    pub response: SamlResponse
+    pub replay_cache: SamlReplayCache
 }
 
 // ---------- exclusive canonicalization (xml-exc-c14n) ----------
@@ -1758,7 +1940,7 @@ priv struct CanonOut {
     next_pos: u64
 }
 
-priv fn canon_element(xml: str, pos: u64, anc_prefixes: Vec<str>, anc_uris: Vec<str>, rend_prefixes: Vec<str>, rend_uris: Vec<str>, exclude_start: u64, exclude_end: u64, depth: u64) -> Result<CanonOut, str> {
+priv fn canon_element(xml: str, pos: u64, anc_prefixes: Vec<str>, anc_uris: Vec<str>, rend_prefixes: Vec<str>, rend_uris: Vec<str>, exclude_start: u64, exclude_end: u64, depth: u64, inclusive: Vec<str>) -> Result<CanonOut, str> {
     if depth > 32 { return .Err("c14n: nesting too deep") }
     if pos + 1 >= xml.len() || xml.byte(pos) != 60 {
         return .Err("c14n: element expected")
@@ -1850,6 +2032,27 @@ priv fn canon_element(xml: str, pos: u64, anc_prefixes: Vec<str>, anc_uris: Vec<
             utilized.push(attr_prefix)
         }
         ai = ai + 1
+    }
+    // InclusiveNamespaces PrefixList: a listed prefix that is in
+    // scope with a non-empty URI is treated as visibly utilized
+    // at every element of the canonicalized subtree (the
+    // rendered-namespace tracking below still emits it only
+    // where the binding first appears or changes). "#default"
+    // names the default namespace. A listed prefix that is not
+    // in scope, or bound to the empty URI, renders nothing, per
+    // xml-exc-c14n; the xml prefix is never rendered.
+    let ii: u64 = 0
+    loop {
+        if ii >= inclusive.len() { break }
+        let token = inclusive[ii]
+        let prefix = if token == "#default" { "" } else { token.clone() }
+        if prefix != "xml" && !utilized.contains(prefix) {
+            let uri = ns_lookup(scope_prefixes, scope_uris, prefix)
+            if !(uri is .None) && (uri ?? "") != "" {
+                utilized.push(prefix)
+            }
+        }
+        ii = ii + 1
     }
     // Sort utilized prefixes lexicographically ("" sorts first).
     let si: u64 = 0
@@ -1993,7 +2196,7 @@ priv fn canon_element(xml: str, pos: u64, anc_prefixes: Vec<str>, anc_uris: Vec<
             }
             let child_r = canon_element(xml, cur, scope_prefixes, scope_uris,
                 new_rend_prefixes, new_rend_uris,
-                exclude_start, exclude_end, depth + 1)
+                exclude_start, exclude_end, depth + 1, inclusive)
             let child = match child_r {
                 .Ok(v) => v,
                 .Err(m) => return .Err(m),
@@ -2019,9 +2222,10 @@ priv fn canon_element(xml: str, pos: u64, anc_prefixes: Vec<str>, anc_uris: Vec<
 
 // Exclusive canonical form of one parsed element, optionally
 // excluding a child subtree by byte span (0, 0 excludes nothing).
-priv fn exc_c14n(xml: str, node: XmlNode, exclude_start: u64, exclude_end: u64) -> Result<Vec<u8>, str> {
+priv fn exc_c14n(xml: str, node: XmlNode, exclude_start: u64, exclude_end: u64, inclusive: Vec<str>) -> Result<Vec<u8>, str> {
     let r = canon_element(xml, node.start_pos, node.ns_prefixes, node.ns_uris,
-        Vec.new<str>(), Vec.new<str>(), exclude_start, exclude_end, 0)
+        Vec.new<str>(), Vec.new<str>(), exclude_start, exclude_end, 0,
+        inclusive)
     let out = match r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
@@ -2065,6 +2269,297 @@ pub fn saml_idp_key_ec(curve: str, x: Vec<u8>, y: Vec<u8>) -> SamlIdpKey {
         x: x.clone(),
         y: y.clone(),
     }
+}
+
+// Policy floor for a pinned IdP key, checked at pin-extraction
+// time and again at verification time (the struct fields are
+// public, so a caller can hand-build a key): RSA 2048-4096
+// bits, odd modulus, odd exponent in [3, 2^32); EC P-256/P-384/
+// P-521 with exact coordinate lengths and an on-curve point.
+// Anything weaker or stranger is refused, not verified
+// leniently.
+priv fn saml_idp_key_error(key: SamlIdpKey) -> str {
+    if key.kind == "rsa" {
+        let n = strip_leading_zeros(key.modulus)
+        let e = strip_leading_zeros(key.exponent)
+        if n.len() < 256 || n.len() > 512 {
+            return "saml: RSA modulus length is refused (2048 to 4096 bits)"
+        }
+        let first_bits: u64 = 0
+        let v = n[0].to_u64()
+        loop {
+            if v == 0 { break }
+            first_bits = first_bits + 1
+            v = v >> 1
+        }
+        if (n.len() - 1) * 8 + first_bits < 2048 {
+            return "saml: RSA modulus is below 2048 bits"
+        }
+        if n[n.len() - 1] % 2 == 0 {
+            return "saml: RSA modulus must be odd"
+        }
+        if e.is_empty() || e.len() > 4 || e[e.len() - 1] % 2 == 0
+            || (e.len() == 1 && e[0] < 3) {
+            return "saml: RSA exponent is refused"
+        }
+        return ""
+    }
+    if key.kind == "ec" {
+        if !ec_public_key_valid(key.curve, key.x, key.y) {
+            return "saml: EC public key is refused"
+        }
+        return ""
+    }
+    "saml: pinned IdP key kind is refused"
+}
+
+// ---------- minimal DER reader (pinned key material only) ----------
+
+priv struct SamlDerTlv {
+    start: u64
+    tag: u8
+    content_start: u64
+    content_len: u64
+    next_pos: u64
+}
+
+// One definite-length TLV with a single-byte tag. Indefinite
+// lengths, multi-byte tags, and non-minimal long-form lengths
+// are refused: pinned key material has one canonical encoding.
+priv fn saml_der_read(bs: Vec<u8>, pos: u64) -> Result<SamlDerTlv, str> {
+    if pos + 2 > bs.len() { return .Err("der: truncated") }
+    let tag = bs[pos]
+    if tag & 31 == 31 { return .Err("der: multi-byte tag is refused") }
+    let first_len = bs[pos + 1].to_u64()
+    let header: u64 = 2
+    let content_len: u64 = 0
+    if first_len < 128 {
+        content_len = first_len
+    } else {
+        let len_bytes = first_len & 127
+        if len_bytes == 0 || len_bytes > 2 {
+            return .Err("der: length form is refused")
+        }
+        if pos + 2 + len_bytes > bs.len() {
+            return .Err("der: truncated length")
+        }
+        if bs[pos + 2] == 0 {
+            return .Err("der: non-minimal length is refused")
+        }
+        let i: u64 = 0
+        loop {
+            if i >= len_bytes { break }
+            content_len = content_len * 256 + bs[pos + 2 + i].to_u64()
+            i = i + 1
+        }
+        if content_len < 128 {
+            return .Err("der: non-minimal length is refused")
+        }
+        header = 2 + len_bytes
+    }
+    if pos + header + content_len > bs.len() {
+        return .Err("der: content overruns input")
+    }
+    .Ok(SamlDerTlv {
+        start: pos,
+        tag: tag,
+        content_start: pos + header,
+        content_len: content_len,
+        next_pos: pos + header + content_len,
+    })
+}
+
+priv fn saml_der_children(bs: Vec<u8>, tlv: SamlDerTlv) -> Result<Vec<SamlDerTlv>, str> {
+    let out = Vec.new<SamlDerTlv>()
+    let pos = tlv.content_start
+    let end = tlv.content_start + tlv.content_len
+    loop {
+        if pos >= end { break }
+        if out.len() >= 32 { return .Err("der: too many elements") }
+        let child_r = saml_der_read(bs, pos)
+        let child = match child_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        pos = child.next_pos
+        out.push(child)
+    }
+    if pos != end { return .Err("der: element overruns parent") }
+    .Ok(out)
+}
+
+priv fn saml_der_content(bs: Vec<u8>, tlv: SamlDerTlv) -> Vec<u8> {
+    bytes_slice(bs, tlv.content_start, tlv.content_start + tlv.content_len)
+}
+
+priv fn saml_bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn saml_oid_bytes(hex: str) -> Vec<u8> {
+    match hex_decode(hex) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+}
+
+// SubjectPublicKeyInfo ::= SEQUENCE { algorithm, BIT STRING }.
+// RSA and EC (P-256/P-384/P-521, uncompressed point) only;
+// every other algorithm or curve is refused by name. This is
+// how IdP metadata actually carries the key, so the caller
+// pins the metadata value instead of transcribing components.
+priv fn saml_idp_key_from_spki_der(der: Vec<u8>) -> Result<SamlIdpKey, str> {
+    if der.is_empty() || der.len() > 8192 {
+        return .Err("saml: pinned key size is out of range")
+    }
+    let top_r = saml_der_read(der, 0)
+    let top = match top_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if top.tag != 48 || top.next_pos != der.len() {
+        return .Err("saml: SubjectPublicKeyInfo shape is refused")
+    }
+    let parts_r = saml_der_children(der, top)
+    let parts = match parts_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if parts.len() != 2 || parts[0].tag != 48 || parts[1].tag != 3 {
+        return .Err("saml: SubjectPublicKeyInfo shape is refused")
+    }
+    let alg_r = saml_der_children(der, parts[0])
+    let alg = match alg_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if alg.is_empty() || alg.len() > 2 || alg[0].tag != 6 {
+        return .Err("saml: key algorithm shape is refused")
+    }
+    let oid = saml_der_content(der, alg[0])
+    let bit_string = saml_der_content(der, parts[1])
+    if bit_string.is_empty() || bit_string[0] != 0 {
+        return .Err("saml: public key BIT STRING is refused")
+    }
+    let key_bytes = bytes_slice(bit_string, 1, bit_string.len())
+    if saml_bytes_equal(oid, saml_oid_bytes("2a864886f70d010101")) {
+        if alg.len() != 2 || alg[1].tag != 5 || alg[1].content_len != 0 {
+            return .Err("saml: RSA algorithm parameters are refused")
+        }
+        let seq_r = saml_der_read(key_bytes, 0)
+        let seq = match seq_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        if seq.tag != 48 || seq.next_pos != key_bytes.len() {
+            return .Err("saml: RSA public key shape is refused")
+        }
+        let ints_r = saml_der_children(key_bytes, seq)
+        let ints = match ints_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        if ints.len() != 2 || ints[0].tag != 2 || ints[1].tag != 2 {
+            return .Err("saml: RSA public key shape is refused")
+        }
+        let modulus = saml_der_content(key_bytes, ints[0])
+        let exponent = saml_der_content(key_bytes, ints[1])
+        // DER INTEGERs are signed: a leading 0x00 is the sign
+        // pad, a set top bit without it is a negative number,
+        // and a redundant leading zero is non-canonical.
+        if modulus.is_empty() || exponent.is_empty()
+            || modulus[0] >= 128 || exponent[0] >= 128
+            || (modulus.len() > 1 && modulus[0] == 0
+                && modulus[1] < 128)
+            || (exponent.len() > 1 && exponent[0] == 0
+                && exponent[1] < 128) {
+            return .Err("saml: RSA public key integer is refused")
+        }
+        let key = saml_idp_key_rsa(strip_leading_zeros(modulus),
+            strip_leading_zeros(exponent))
+        let e = saml_idp_key_error(key)
+        if !e.is_empty() { return .Err(e) }
+        return .Ok(key)
+    }
+    if saml_bytes_equal(oid, saml_oid_bytes("2a8648ce3d0201")) {
+        if alg.len() != 2 || alg[1].tag != 6 {
+            return .Err("saml: EC curve parameters are refused")
+        }
+        let curve_oid = saml_der_content(der, alg[1])
+        let curve = ""
+        let size: u64 = 0
+        if saml_bytes_equal(curve_oid, saml_oid_bytes("2a8648ce3d030107")) {
+            curve = "P-256"
+            size = 32
+        } else if saml_bytes_equal(curve_oid, saml_oid_bytes("2b81040022")) {
+            curve = "P-384"
+            size = 48
+        } else if saml_bytes_equal(curve_oid, saml_oid_bytes("2b81040023")) {
+            curve = "P-521"
+            size = 66
+        } else {
+            return .Err("saml: EC curve is refused")
+        }
+        if key_bytes.len() != 1 + 2 * size || key_bytes[0] != 4 {
+            return .Err("saml: EC point form is refused")
+        }
+        let key = saml_idp_key_ec(curve,
+            bytes_slice(key_bytes, 1, 1 + size),
+            bytes_slice(key_bytes, 1 + size, 1 + 2 * size))
+        let e = saml_idp_key_error(key)
+        if !e.is_empty() { return .Err(e) }
+        return .Ok(key)
+    }
+    .Err("saml: pinned key algorithm is refused")
+}
+
+pub fn saml_idp_key_from_spki_b64(spki_b64: str) -> Result<SamlIdpKey, str> {
+    if spki_b64.len() > 16384 {
+        return .Err("saml: pinned key size is out of range")
+    }
+    let der_r = b64_decode_ws(spki_b64)
+    let der = match der_r {
+        .Ok(v) => v,
+        .Err(_) => return .Err("saml: pinned key is not base64"),
+    }
+    saml_idp_key_from_spki_der(der)
+}
+
+// Extracts the key from a pinned X.509 certificate (the form
+// IdP metadata carries in ds:X509Certificate). No chain,
+// expiry, or name validation: the caller pins this exact
+// certificate as the trust anchor, so those checks would add
+// no trust; rotation and expiry policy stay with the caller.
+// Only the TBSCertificate walk to subjectPublicKeyInfo is
+// performed, strictly, and the extracted key must still pass
+// the policy floor above.
+pub fn saml_idp_key_from_certificate_b64(cert_b64: str) -> Result<SamlIdpKey, str> {
+    if cert_b64.len() > 32768 {
+        return .Err("saml: pinned certificate size is out of range")
+    }
+    let der_r = b64_decode_ws(cert_b64)
+    let der = match der_r {
+        .Ok(v) => v,
+        .Err(_) => return .Err("saml: pinned certificate is not base64"),
+    }
+    if der.is_empty() || der.len() > 16384 {
+        return .Err("saml: pinned certificate size is out of range")
+    }
+    let top_r = saml_der_read(der, 0)
+    let top = match top_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if top.tag != 48 || top.next_pos != der.len() {
+        return .Err("saml: certificate shape is refused")
+    }
+    let cert_parts_r = saml_der_children(der, top)
+    let cert_parts = match cert_parts_r {
+        .Ok(v) => v, .Err(m) => return .Err(m),
+    }
+    if cert_parts.len() != 3 || cert_parts[0].tag != 48 {
+        return .Err("saml: certificate shape is refused")
+    }
+    let tbs_r = saml_der_children(der, cert_parts[0])
+    let tbs = match tbs_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    // [0] version (optional), serial, signature, issuer,
+    // validity, subject, subjectPublicKeyInfo, ...
+    let idx: u64 = 0
+    if !tbs.is_empty() && tbs[0].tag == 160 { idx = 1 }
+    if tbs.len() < idx + 6 {
+        return .Err("saml: certificate shape is refused")
+    }
+    let spki = tbs[idx + 5]
+    if spki.tag != 48 {
+        return .Err("saml: certificate public key shape is refused")
+    }
+    saml_idp_key_from_spki_der(bytes_slice(der, spki.start, spki.next_pos))
 }
 
 // Base64 as it appears in XMLDSig values and POST fields:
@@ -2141,6 +2636,75 @@ priv fn ds_child_error(node: XmlNode, local_name: str) -> str {
     xml_ns_error(node, XMLDSIG_NS)
 }
 
+// InclusiveNamespaces PrefixList of a CanonicalizationMethod or
+// exclusive-c14n Transform element: at most one such child, in
+// the xml-exc-c14n namespace, PrefixList its only attribute,
+// tokens NCNames or #default, bounded count, no duplicates, no
+// text or child elements. Anything else is refused: an
+// unrecognised algorithm parameter must never be silently
+// ignored while the digest is computed without it.
+priv fn inclusive_prefixes_of(node: XmlNode) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    if node.children.is_empty() { return .Ok(out) }
+    if node.children.len() != 1
+        || node.children[0].local_name != "InclusiveNamespaces"
+        || node.children[0].ns_uri != EXC_C14N {
+        return .Err("saml: algorithm element shape is refused")
+    }
+    let inc = node.children[0]
+    if !inc.children.is_empty() || !xml_trim(inc.text).is_empty() {
+        return .Err("saml: InclusiveNamespaces shape is refused")
+    }
+    let ai: u64 = 0
+    loop {
+        if ai >= inc.attr_keys.len() { break }
+        let key = inc.attr_keys[ai]
+        if key != "PrefixList" && key != "xmlns"
+            && !key.starts_with("xmlns:") {
+            return .Err("saml: InclusiveNamespaces attribute is refused")
+        }
+        ai = ai + 1
+    }
+    let list = xml_opt_attr(inc, "PrefixList")
+    if list.is_empty() || list.len() > 512 {
+        return .Err("saml: InclusiveNamespaces PrefixList is refused")
+    }
+    // Whitespace-separated tokens (space/tab/CR/LF per XML).
+    let i: u64 = 0
+    loop {
+        if i >= list.len() { break }
+        let b = list.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i = i + 1
+            continue
+        }
+        let start = i
+        loop {
+            if i >= list.len() { break }
+            let c = list.byte(i)
+            if c == 32 || c == 9 || c == 10 || c == 13 { break }
+            i = i + 1
+        }
+        let token = list[start..i].clone()
+        if token != "#default"
+            && (token.contains(":") || token == "xmlns"
+                || !xml_qname_ok(token)) {
+            return .Err("saml: InclusiveNamespaces prefix is refused")
+        }
+        if out.contains(token) {
+            return .Err("saml: InclusiveNamespaces prefix is duplicated")
+        }
+        out.push(token)
+        if out.len() > 32 {
+            return .Err("saml: InclusiveNamespaces holds too many prefixes")
+        }
+    }
+    if out.is_empty() {
+        return .Err("saml: InclusiveNamespaces PrefixList is refused")
+    }
+    .Ok(out)
+}
+
 // Verifies one enveloped Signature that is a direct child of
 // parent, against the pinned key. The Reference must name the
 // parent's own ID, and the digest is computed over the parent
@@ -2172,8 +2736,10 @@ priv fn verify_one_saml_signature(xml: str, parent: XmlNode, sig: XmlNode, key: 
     if canon_alg != EXC_C14N && canon_alg != "${EXC_C14N}WithComments" {
         return .Err("saml: canonicalization method is refused: ${canon_alg}")
     }
-    if !canon_method.children.is_empty() {
-        return .Err("saml: CanonicalizationMethod parameters are refused")
+    let canon_inclusive_r = inclusive_prefixes_of(canon_method)
+    let canon_inclusive = match canon_inclusive_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
     }
     let sig_method = signed_info.children[1]
     e = ds_child_error(sig_method, "SignatureMethod")
@@ -2209,23 +2775,29 @@ priv fn verify_one_saml_signature(xml: str, parent: XmlNode, sig: XmlNode, key: 
     }
     let seen_enveloped = false
     let seen_c14n = false
+    let digest_inclusive = Vec.new<str>()
     let ti: u64 = 0
     loop {
         if ti >= transforms.children.len() { break }
         let transform = transforms.children[ti]
         e = ds_child_error(transform, "Transform")
         if !e.is_empty() { return .Err(e) }
-        if !transform.children.is_empty() {
-            return .Err("saml: transform parameters (including InclusiveNamespaces) are refused")
-        }
         let alg = xml_opt_attr(transform, "Algorithm")
         // Order is enforced: enveloped-signature first, then
         // exclusive C14N, matching how the digest is computed.
         if ti == 0
             && alg == "http://www.w3.org/2000/09/xmldsig#enveloped-signature" {
+            if !transform.children.is_empty() {
+                return .Err("saml: enveloped-signature transform parameters are refused")
+            }
             seen_enveloped = true
         } else if ti == 1
             && (alg == EXC_C14N || alg == "${EXC_C14N}WithComments") {
+            let inc_r = inclusive_prefixes_of(transform)
+            digest_inclusive = match inc_r {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
             seen_c14n = true
         } else {
             return .Err("saml: transform is refused or out of order: ${alg}")
@@ -2253,7 +2825,7 @@ priv fn verify_one_saml_signature(xml: str, parent: XmlNode, sig: XmlNode, key: 
         .Ok(v) => v,
         .Err(_) => return .Err("saml: DigestValue is not valid base64"),
     }
-    let canon_r = exc_c14n(xml, parent, sig.start_pos, sig.end_pos)
+    let canon_r = exc_c14n(xml, parent, sig.start_pos, sig.end_pos, digest_inclusive)
     let canon = match canon_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
@@ -2262,7 +2834,7 @@ priv fn verify_one_saml_signature(xml: str, parent: XmlNode, sig: XmlNode, key: 
     if !constant_time_eq(actual_digest, expected_digest) {
         return .Err("saml: signature reference digest does not match")
     }
-    let signed_info_canon_r = exc_c14n(xml, signed_info, 0, 0)
+    let signed_info_canon_r = exc_c14n(xml, signed_info, 0, 0, canon_inclusive)
     let signed_info_canon = match signed_info_canon_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
@@ -2305,9 +2877,8 @@ priv fn saml_relay_state_error(pending: SamlPendingRequest, presented_relay_stat
 }
 
 priv fn verify_saml_response_signed_inner(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, key: SamlIdpKey, pending: SamlPendingRequest, presented_relay_state: str, check_relay_state: bool, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
-    if key.kind != "rsa" && key.kind != "ec" {
-        return .Err("saml: pinned IdP key kind is refused")
-    }
+    let key_e = saml_idp_key_error(key)
+    if !key_e.is_empty() { return .Err(key_e) }
     if check_relay_state {
         let relay_e = saml_relay_state_error(pending, presented_relay_state)
         if !relay_e.is_empty() { return .Err(relay_e) }
@@ -2404,4 +2975,60 @@ pub fn verify_saml_response_post_signed_relay(field_value: str, presented_relay_
     }
     verify_saml_response_signed_relay(text, sp, idp, key, pending,
         presented_relay_state, now, skew_seconds)
+}
+
+// ---------- integrated verify + replay (one-time use) ----------
+//
+// verify_saml_response_signed plus the assertion replay cache,
+// folded into one call so one-time use cannot be forgotten:
+// the response/assertion IDs are recorded only after signature
+// and every profile check pass, the entry lives until
+// Conditions/@NotOnOrAfter + clock skew (the whole acceptance
+// window), and a second presentation of the same assertion is
+// refused. Persist the returned cache atomically with session
+// creation and with consuming the pending request; on Err the
+// caller's cache is unchanged and must be kept as-is.
+priv fn saml_finish_replay(cache: SamlReplayCache, verified: Result<SamlResponse, str>, now: i64, skew_seconds: i64) -> Result<SamlVerifiedResponse, str> {
+    let response = match verified {
+        .Ok(v) => v.clone(),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let checked_r = saml_replay_check_until(cache, response, now,
+        response.conditions_not_on_or_after + skew_seconds)
+    let checked = match checked_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    .Ok(SamlVerifiedResponse {
+        response: response, replay_cache: checked,
+    })
+}
+
+pub fn verify_saml_response_signed_replay(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, key: SamlIdpKey, pending: SamlPendingRequest, cache: SamlReplayCache, now: i64, skew_seconds: i64) -> Result<SamlVerifiedResponse, str> {
+    saml_finish_replay(cache,
+        verify_saml_response_signed(xml, sp, idp, key, pending,
+            now, skew_seconds),
+        now, skew_seconds)
+}
+
+pub fn verify_saml_response_signed_relay_replay(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, key: SamlIdpKey, pending: SamlPendingRequest, presented_relay_state: str, cache: SamlReplayCache, now: i64, skew_seconds: i64) -> Result<SamlVerifiedResponse, str> {
+    saml_finish_replay(cache,
+        verify_saml_response_signed_relay(xml, sp, idp, key, pending,
+            presented_relay_state, now, skew_seconds),
+        now, skew_seconds)
+}
+
+pub fn verify_saml_response_post_signed_replay(field_value: str, sp: SamlSpConfig, idp: SamlIdpConfig, key: SamlIdpKey, pending: SamlPendingRequest, cache: SamlReplayCache, now: i64, skew_seconds: i64) -> Result<SamlVerifiedResponse, str> {
+    saml_finish_replay(cache,
+        verify_saml_response_post_signed(field_value, sp, idp, key,
+            pending, now, skew_seconds),
+        now, skew_seconds)
+}
+
+pub fn verify_saml_response_post_signed_relay_replay(field_value: str, presented_relay_state: str, sp: SamlSpConfig, idp: SamlIdpConfig, key: SamlIdpKey, pending: SamlPendingRequest, cache: SamlReplayCache, now: i64, skew_seconds: i64) -> Result<SamlVerifiedResponse, str> {
+    saml_finish_replay(cache,
+        verify_saml_response_post_signed_relay(field_value,
+            presented_relay_state, sp, idp, key, pending,
+            now, skew_seconds),
+        now, skew_seconds)
 }

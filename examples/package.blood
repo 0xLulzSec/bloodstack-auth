@@ -1,7 +1,7 @@
 /// Runnable example for bloodstack_auth; not part of the library.
 Package {
     name: "bloodstack_auth_example"
-    version: "0.5.0"
+    version: "0.5.1"
     entry: "bloodstack_auth.main"
     caps: [.Stdio, .Random]
     deps: [

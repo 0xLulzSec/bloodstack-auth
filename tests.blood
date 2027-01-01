@@ -2829,3 +2829,406 @@ test "audit2 origin fetch webauthn misc" {
     assert parse_client_extension_outputs("{\"unknownExt\":true}")
         is .Err(_)
 }
+
+// ---------- SAML expansion: InclusiveNamespaces, pinned-key
+// extraction, wrapping scan, integrated replay ----------
+// Fixture signed offline with OpenSSL over an independently
+// computed exclusive-c14n form (Python xml.etree canonicalize
+// cross-checked against the SAML_DOC_ASSERT_RSA digest, plus
+// the InclusiveNamespaces declarations rendered at the apex).
+// Only the public key / certificate / signature are pinned
+// here; the private key never enters the repository. The
+// assertion omits Conditions/@NotBefore and the bearer
+// SubjectConfirmationData/@InResponseTo (both optional in
+// SAML 2.0) and carries InclusiveNamespaces on both the
+// CanonicalizationMethod ("saml xs") and the Transform
+// ("samlp xs #default").
+const SAML_DOC_INCLUSIVE_RSA: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns=\"urn:example:default-ns\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_req12345678\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:Assertion ID=\"_assert1\" IssueInstant=\"2030-01-01T00:00:00Z\" Version=\"2.0\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"><InclusiveNamespaces xmlns=\"http://www.w3.org/2001/10/xml-exc-c14n#\" PrefixList=\"saml xs\"/></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"><InclusiveNamespaces xmlns=\"http://www.w3.org/2001/10/xml-exc-c14n#\" PrefixList=\"samlp xs #default\"/></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>3inqO5FzOBrLfgADh8LW61vm/VvVREYvtbpT5/XwWWI=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>YGiZSclHb+W08WJBpi7siUbd2TnfINo+EOpe5vFQt3RVFiCuKItmNK0X9gWEz0KE10qnRALqDce0NXv3bVBfkF5msl7WgIqY2pJPRzwes/yC/1DvIR89PoPzmahTNn6vHp4oH1yLLRqHL0EGKH1mTRRHux+vI8uCTpr5NJApy1Hcsm4g3sU9ANIAIAcLa+yfwI46Leq7A0UclQ46UUkVxkXqaeAWrdf1mSHKNkravizmTrwVpplbKbvJ3nU3466cnNTomY0NGxmwe+EqnjR7AtCP1cbhPljXr7oUeOH7/orCTe40rNj1SMyxPdI3XVLI6to9CRE7OzolhC5yRE1ELw==</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"https://app.example.com/saml/acs\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotOnOrAfter=\"2030-01-01T00:10:00Z\"><saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+const SAML_IDP_CERT_B64: str = "MIIDFTCCAf2gAwIBAgIUGjrvURKPA42WsD1ByjjTbUuquyowDQYJKoZIhvcNAQELBQAwGjEYMBYGA1UEAwwPaWRwLmV4YW1wbGUuY29tMB4XDTI3MDEwMTA4NDMzMFoXDTM2MTIyOTA4NDMzMFowGjEYMBYGA1UEAwwPaWRwLmV4YW1wbGUuY29tMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAujSSV98XaFxHvgzuVEFmRgTbDQl3GC9PUjUQPpXLtTeZWT5woK7A3zqaD8l0Fb6W8wwntju0DVdWaPdrsQwtIm8w6/fjaYrWOUH1raZGmVWM1sTYjq6571tD+AGHa3qJseqXgBvJMySxXwx6AtwSkn7KV4scNhAcTuV7yezcTjgYZQT57miXXDEoYbrDmItM62+u8IzfhSRFasX95vZJBEwaGaSOqFZMAOh3Wy4Fb2ctda/fN+UF9g7RklphBrkacWPhrwAzH3c5Ea1k6n9PF79Lw5avpwCUCch9bgEdVZgo+W6mIT+bk9uRakMnkXoOfuAeF33WkBmd2LnEgngmeQIDAQABo1MwUTAdBgNVHQ4EFgQUxjz8nL5kLWELUS1r0HKA4B9vyX8wHwYDVR0jBBgwFoAUxjz8nL5kLWELUS1r0HKA4B9vyX8wDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAa2HSOnc6FbAQXqllJawERhJHYR4ZsXnGBnhsdTh7hRtXTMslegaP+RYEgT/sn1DsNnEuRUl1R50ccRoY8tiVhUxFlmiJC9+81pij6tviDIx/fFkX91c9FcXbHNfgu1EXEGu8zmyjGSFJs+pXNULBjZoFrnJL1IOHBwbOkRa6tNV+ApkegeknRsgKUIszwNWORe3UwxcaoaUVfBnPx/MCGL2hsg0SGlyx8Hg/+Aa2hzTtdUaTUJNVaylv2oR/65k8s94iBOBmenEr/lsXuTtcMd/5nB8yNpHRSEgI1ebeDCUfCSBk0PHSTEE/YKVDIQ4ynwFKcYLvRFlwKi5RR7V8EA=="
+const SAML_IDP_SPKI_B64: str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAujSSV98XaFxHvgzuVEFmRgTbDQl3GC9PUjUQPpXLtTeZWT5woK7A3zqaD8l0Fb6W8wwntju0DVdWaPdrsQwtIm8w6/fjaYrWOUH1raZGmVWM1sTYjq6571tD+AGHa3qJseqXgBvJMySxXwx6AtwSkn7KV4scNhAcTuV7yezcTjgYZQT57miXXDEoYbrDmItM62+u8IzfhSRFasX95vZJBEwaGaSOqFZMAOh3Wy4Fb2ctda/fN+UF9g7RklphBrkacWPhrwAzH3c5Ea1k6n9PF79Lw5avpwCUCch9bgEdVZgo+W6mIT+bk9uRakMnkXoOfuAeF33WkBmd2LnEgngmeQIDAQAB"
+const SAML_INCLUSIVE_RSA_N_HEX: str = "ba349257df17685c47be0cee5441664604db0d0977182f4f5235103e95cbb53799593e70a0aec0df3a9a0fc97415be96f30c27b63bb40d575668f76bb10c2d226f30ebf7e3698ad63941f5ada64699558cd6c4d88eaeb9ef5b43f801876b7a89b1ea97801bc93324b15f0c7a02dc12927eca578b1c36101c4ee57bc9ecdc4e38186504f9ee68975c312861bac3988b4ceb6faef08cdf8524456ac5fde6f649044c1a19a48ea8564c00e8775b2e056f672d75afdf37e505f60ed1925a6106b91a7163e1af00331f773911ad64ea7f4f17bf4bc396afa7009409c87d6e011d559828f96ea6213f9b93db916a4327917a0e7ee01e177dd690199dd8b9c482782679"
+
+test "saml inclusive namespaces and cert pin verify" {
+    let cert_key_r = saml_idp_key_from_certificate_b64(SAML_IDP_CERT_B64)
+    assert cert_key_r is .Ok(_)
+    let cert_key = match cert_key_r {
+        .Ok(v) => v,
+        .Err(_) => saml_idp_key_rsa(wa_hex("00"), wa_hex("03")),
+    }
+    let r = verify_saml_response_signed(SAML_DOC_INCLUSIVE_RSA,
+        saml_sp(), saml_idp(), cert_key, saml_pending(), NOW + 60, 60)
+    assert r is .Ok(v) && v.name_id == "user@example.com"
+        && v.conditions_not_before == 0
+        && v.subject_in_response_to.is_empty()
+    // Same key via SPKI pin and via raw components.
+    let spki_key_r = saml_idp_key_from_spki_b64(SAML_IDP_SPKI_B64)
+    assert spki_key_r is .Ok(_)
+    let spki_key = match spki_key_r {
+        .Ok(v) => v,
+        .Err(_) => saml_idp_key_rsa(wa_hex("00"), wa_hex("03")),
+    }
+    assert verify_saml_response_signed(SAML_DOC_INCLUSIVE_RSA,
+        saml_sp(), saml_idp(), spki_key, saml_pending(),
+        NOW + 60, 60) is .Ok(_)
+    let raw_key = saml_idp_key_rsa(
+        wa_hex(SAML_INCLUSIVE_RSA_N_HEX), wa_hex("010001"))
+    assert verify_saml_response_signed(SAML_DOC_INCLUSIVE_RSA,
+        saml_sp(), saml_idp(), raw_key, saml_pending(),
+        NOW + 60, 60) is .Ok(_)
+    // Dropping a listed prefix changes the canonical form: the
+    // Transform list feeds the digest, the CanonicalizationMethod
+    // list feeds the SignedInfo signature. Both must fail.
+    let dropped_digest = SAML_DOC_INCLUSIVE_RSA.replace(
+        "PrefixList=\"samlp xs #default\"", "PrefixList=\"samlp #default\"")
+    assert verify_saml_response_signed(dropped_digest,
+        saml_sp(), saml_idp(), cert_key, saml_pending(),
+        NOW + 60, 60) is .Err(m) && m.contains("digest")
+    let dropped_canon = SAML_DOC_INCLUSIVE_RSA.replace(
+        "PrefixList=\"saml xs\"", "PrefixList=\"xs\"")
+    assert verify_saml_response_signed(dropped_canon,
+        saml_sp(), saml_idp(), cert_key, saml_pending(),
+        NOW + 60, 60) is .Err(_)
+    // Malformed PrefixList shapes are refused by name, never
+    // silently ignored.
+    for bad_list in ["saml saml", "saml evil:prefix", "saml #bogus",
+            ""] {
+        let bad = SAML_DOC_INCLUSIVE_RSA.replace(
+            "PrefixList=\"saml xs\"", "PrefixList=\"${bad_list}\"")
+        assert verify_saml_response_signed(bad,
+            saml_sp(), saml_idp(), cert_key, saml_pending(),
+            NOW + 60, 60) is .Err(m)
+            && m.contains("InclusiveNamespaces")
+    }
+    let wrong_ns = SAML_DOC_INCLUSIVE_RSA.replace(
+        "<InclusiveNamespaces xmlns=\"http://www.w3.org/2001/10/xml-exc-c14n#\" PrefixList=\"saml xs\"/>",
+        "<InclusiveNamespaces xmlns=\"urn:example:evil\" PrefixList=\"saml xs\"/>")
+    assert verify_saml_response_signed(wrong_ns,
+        saml_sp(), saml_idp(), cert_key, saml_pending(),
+        NOW + 60, 60) is .Err(_)
+    let extra_attr = SAML_DOC_INCLUSIVE_RSA.replace(
+        "PrefixList=\"saml xs\"/>",
+        "PrefixList=\"saml xs\" Bogus=\"1\"/>")
+    assert verify_saml_response_signed(extra_attr,
+        saml_sp(), saml_idp(), cert_key, saml_pending(),
+        NOW + 60, 60) is .Err(m) && m.contains("InclusiveNamespaces")
+}
+
+test "saml wrapping duplicate id and unknown wrapper refused" {
+    // Duplicate ID anywhere: Status reusing the assertion ID.
+    let dup_id = saml_good_xml().replace(
+        "<samlp:Status>", "<samlp:Status ID=\"_assert1\">")
+    assert parse_saml_response_unverified(dup_id) is .Err(m)
+        && m.contains("duplicate ID")
+    // Response ID equal to assertion ID.
+    let same_id = saml_good_xml().replace(
+        "ID=\"_resp1\"", "ID=\"_assert1\"")
+    assert parse_saml_response_unverified(same_id) is .Err(m)
+        && m.contains("duplicate ID")
+    // Malformed IDs (digit-first, embedded space).
+    for bad_id in ["9bad", "a b", ""] {
+        let bad = saml_good_xml().replace(
+            "ID=\"_assert1\"", "ID=\"${bad_id}\"")
+        assert parse_saml_response_unverified(bad) is .Err(_)
+    }
+    // Twin assertion nested in a wrapper (classic wrapping):
+    // refused even though the direct assertion is well-formed.
+    let twin = saml_good_xml().replace(
+        "<saml:Assertion ",
+        "<samlp:Extensions><saml:Assertion ID=\"_evil1\"/></samlp:Extensions><saml:Assertion ")
+    assert parse_saml_response_unverified(twin) is .Err(m)
+        && m.contains("more than one Assertion")
+    // EncryptedAssertion hiding in a wrapper.
+    let encrypted = saml_good_xml().replace(
+        "<saml:Assertion ",
+        "<samlp:Extensions><saml:EncryptedAssertion ID=\"_evil2\"/></samlp:Extensions><saml:Assertion ")
+    assert parse_saml_response_unverified(encrypted) is .Err(m)
+        && m.contains("encrypted")
+    // Unknown wrapper elements are refused, not ignored.
+    let advice = saml_good_xml().replace(
+        "<saml:Subject>", "<saml:Advice/><saml:Subject>")
+    assert parse_saml_response_unverified(advice) is .Err(m)
+        && m.contains("Advice")
+    let extensions = saml_good_xml().replace(
+        "<saml:Assertion ", "<samlp:Extensions/><saml:Assertion ")
+    assert parse_saml_response_unverified(extensions) is .Err(m)
+        && m.contains("Extensions")
+    // A second assertion smuggled inside KeyInfo of an otherwise
+    // validly signed document: signature verifies (KeyInfo is
+    // outside SignedInfo), the wrapping scan still refuses.
+    let key = saml_idp_key_rsa(wa_hex(RSA_N_HEX), wa_hex("010001"))
+    let keyinfo_twin = SAML_DOC_ASSERT_RSA.replace(
+        "</ds:Signature>",
+        "<ds:KeyInfo><saml:Assertion ID=\"_evil3\"/></ds:KeyInfo></ds:Signature>")
+    assert verify_saml_response_signed(keyinfo_twin,
+        saml_sp(), saml_idp(), key, saml_pending(),
+        NOW + 60, 60) is .Err(m)
+        && m.contains("more than one Assertion")
+    // ID-like spellings share the uniqueness rule: xml:id and
+    // ds:Signature/@Id reusing the assertion ID are wrapping
+    // shapes for consumers that resolve those spellings.
+    let xml_id_dup = saml_good_xml().replace(
+        "<samlp:Status>", "<samlp:Status xml:id=\"_assert1\">")
+    assert parse_saml_response_unverified(xml_id_dup) is .Err(m)
+        && m.contains("duplicate ID")
+    let sig_id_dup = SAML_DOC_ASSERT_RSA.replace(
+        "<ds:Signature xmlns:ds=",
+        "<ds:Signature Id=\"_assert1\" xmlns:ds=")
+    assert verify_saml_response_signed(sig_id_dup,
+        saml_sp(), saml_idp(), key, saml_pending(),
+        NOW + 60, 60) is .Err(m) && m.contains("duplicate ID")
+    // Transplant: assertion signature moved onto the Response
+    // (Reference still names the assertion) is refused.
+    let transplant = SAML_DOC_RESP_RSA.replace(
+        "URI=\"#_resp1\"", "URI=\"#_assert1\"")
+    assert verify_saml_response_signed(transplant,
+        saml_sp(), saml_idp(), key, saml_pending(),
+        NOW + 60, 60) is .Err(m) && m.contains("Reference")
+}
+
+test "saml conditions destination inresponseto recipient boundaries" {
+    // Absent Conditions/@NotBefore: profile passes (the keyless
+    // entry point then refuses for lack of a pinned key).
+    let no_not_before = saml_good_xml().replace(
+        " NotBefore=\"2029-12-31T23:55:00Z\"", "")
+    assert verify_saml_response(no_not_before, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("verify_saml_response_signed")
+    // Absent NotOnOrAfter: no expiry bound, refused at parse.
+    let no_expiry = saml_good_xml().replace(
+        " NotOnOrAfter=\"2030-01-01T00:10:00Z\"", "")
+    assert parse_saml_response_unverified(no_expiry) is .Err(_)
+    // NotBefore in the future and NotOnOrAfter exactly now.
+    let future = saml_good_xml().replace(
+        "NotBefore=\"2029-12-31T23:55:00Z\"",
+        "NotBefore=\"2030-01-01T00:05:00Z\"")
+    assert verify_saml_response(future, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 0) is .Err(m)
+        && m.contains("conditions")
+    let boundary = saml_response_xml(
+        "https://idp.example.com/entity",
+        "https://app.example.com/saml/acs", "_req12345678",
+        "https://app.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2030-01-01T00:01:00Z", true)
+    assert verify_saml_response(boundary, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 0) is .Err(m)
+        && m.contains("conditions")
+    // Destination absent or near-miss (trailing slash).
+    let no_destination = saml_good_xml().replace(
+        " Destination=\"https://app.example.com/saml/acs\"", "")
+    assert verify_saml_response(no_destination, saml_sp(),
+        saml_idp(), saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("Destination")
+    let slash_destination = saml_good_xml().replace(
+        "Destination=\"https://app.example.com/saml/acs\"",
+        "Destination=\"https://app.example.com/saml/acs/\"")
+    assert verify_saml_response(slash_destination, saml_sp(),
+        saml_idp(), saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("Destination")
+    // Recipient absent.
+    let no_recipient = saml_good_xml().replace(
+        " Recipient=\"https://app.example.com/saml/acs\"", "")
+    assert parse_saml_response_unverified(no_recipient) is .Err(_)
+    // Response InResponseTo absent: refused.
+    let no_irt = saml_good_xml().replace(
+        " InResponseTo=\"_req12345678\"><saml:Issuer>",
+        "><saml:Issuer>")
+    assert verify_saml_response(no_irt, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("InResponseTo")
+    // SubjectConfirmationData InResponseTo absent: profile
+    // passes; present but mismatched: refused.
+    let scd_no_irt = saml_good_xml().replace(
+        "Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_req12345678\"",
+        "Recipient=\"https://app.example.com/saml/acs\"")
+    assert verify_saml_response(scd_no_irt, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("verify_saml_response_signed")
+    let scd_wrong_irt = saml_good_xml().replace(
+        "Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_req12345678\"",
+        "Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_other99999\"")
+    assert verify_saml_response(scd_wrong_irt, saml_sp(),
+        saml_idp(), saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("InResponseTo")
+}
+
+test "saml replay integrated verify once only" {
+    let key = saml_idp_key_rsa(wa_hex(RSA_N_HEX), wa_hex("010001"))
+    let first_r = verify_saml_response_signed_replay(
+        SAML_DOC_ASSERT_RSA, saml_sp(), saml_idp(), key,
+        saml_pending(), saml_replay_cache_new(), NOW + 60, 60)
+    assert first_r is .Ok(v) && v.response.name_id == "user@example.com"
+        && v.replay_cache.ids.len() == 2
+    let first = match first_r {
+        .Ok(v) => v,
+        .Err(_) => SamlVerifiedResponse {
+            response: match parse_saml_response_unverified(
+                saml_good_xml()) {
+                .Ok(v) => v,
+                .Err(_) => SamlResponse {
+                    id: "", issue_instant: 0, destination: "",
+                    in_response_to: "", issuer: "", status_code: "",
+                    sub_status_code: "", assertion_id: "",
+                    assertion_issuer: "", name_id: "",
+                    name_id_format: "", name_qualifier: "",
+                    sp_name_qualifier: "", assertion_issue_instant: 0,
+                    session_index: "", session_not_on_or_after: 0,
+                    authn_instant: 0, authn_context_class_ref: "",
+                    conditions_not_before: 0,
+                    conditions_not_on_or_after: 0, audiences: [],
+                    audience_restrictions: [], recipient: "",
+                    subject_not_before: 0, subject_not_on_or_after: 0,
+                    subject_in_response_to: "", attributes: [],
+                    response_signature_present: false,
+                    assertion_signature_present: false,
+                },
+            },
+            replay_cache: saml_replay_cache_new(),
+        },
+    }
+    // Second presentation against the persisted cache: refused.
+    assert verify_saml_response_signed_replay(
+        SAML_DOC_ASSERT_RSA, saml_sp(), saml_idp(), key,
+        saml_pending(), first.replay_cache, NOW + 61, 60)
+        is .Err(m) && m.contains("replay")
+    // A failed verification consumes nothing: tampered first,
+    // then the genuine document against the same cache passes.
+    let tampered = SAML_DOC_ASSERT_RSA.replace(
+        "user@example.com</saml:NameID>", "admin@example.com</saml:NameID>")
+    assert verify_saml_response_signed_replay(
+        tampered, saml_sp(), saml_idp(), key, saml_pending(),
+        saml_replay_cache_new(), NOW + 60, 60) is .Err(_)
+    assert verify_saml_response_signed_replay(
+        SAML_DOC_ASSERT_RSA, saml_sp(), saml_idp(), key,
+        saml_pending(), saml_replay_cache_new(), NOW + 60, 60)
+        is .Ok(_)
+    // POST + RelayState integrated form.
+    let relay_pending = SamlPendingRequest {
+        request_id: "_req12345678", relay_state: "relay-1",
+        expires_at: NOW + 600 }
+    assert verify_saml_response_post_signed_relay_replay(
+        b64_encode(bytes_of(SAML_DOC_ASSERT_RSA)), "relay-1",
+        saml_sp(), saml_idp(), key, relay_pending,
+        saml_replay_cache_new(), NOW + 60, 60) is .Ok(_)
+    assert verify_saml_response_post_signed_relay_replay(
+        b64_encode(bytes_of(SAML_DOC_ASSERT_RSA)), "relay-2",
+        saml_sp(), saml_idp(), key, relay_pending,
+        saml_replay_cache_new(), NOW + 60, 60) is .Err(_)
+    // The cache entry outlives Conditions/@NotOnOrAfter by the
+    // clock skew (NOW+600 + 60), covering the whole acceptance
+    // window; a replay inside that window is refused.
+    assert first.replay_cache.expires_at[0] == NOW + 660
+        && first.replay_cache.expires_at[1] == NOW + 660
+    let long_pending = SamlPendingRequest {
+        request_id: "_req12345678", relay_state: "",
+        expires_at: NOW + 3600 }
+    assert verify_saml_response_signed_replay(
+        SAML_DOC_ASSERT_RSA, saml_sp(), saml_idp(), key,
+        long_pending, first.replay_cache, NOW + 330, 60)
+        is .Err(m) && m.contains("replay")
+    // Malformed caches fail closed.
+    let dup_cache = SamlReplayCache {
+        ids: ["_other1", "_other1"],
+        expires_at: [NOW + 600, NOW + 600] }
+    assert verify_saml_response_signed_replay(
+        SAML_DOC_ASSERT_RSA, saml_sp(), saml_idp(), key,
+        saml_pending(), dup_cache, NOW + 60, 60) is .Err(m)
+        && m.contains("malformed")
+    let empty_id_cache = SamlReplayCache {
+        ids: [""], expires_at: [NOW + 600] }
+    assert verify_saml_response_signed_replay(
+        SAML_DOC_ASSERT_RSA, saml_sp(), saml_idp(), key,
+        saml_pending(), empty_id_cache, NOW + 60, 60) is .Err(m)
+        && m.contains("malformed")
+    let ragged_cache = SamlReplayCache {
+        ids: ["_other1"], expires_at: [] }
+    assert verify_saml_response_signed_replay(
+        SAML_DOC_ASSERT_RSA, saml_sp(), saml_idp(), key,
+        saml_pending(), ragged_cache, NOW + 60, 60) is .Err(m)
+        && m.contains("malformed")
+}
+
+test "saml pinned key extraction refusals" {
+    // EC SPKI extraction (P-256 fixture point).
+    let ec_spki_r = saml_idp_key_from_spki_b64(
+        "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE8Fo2XZW+f3dEV9eUfwa6QOxmQ6ieBDtLD6Epy3Y1LoNhKtS5vS+T1TYHn3pAS8RnpCaV61VFb30om3Scq0HecQ==")
+    assert ec_spki_r is .Ok(v) && v.kind == "ec" && v.curve == "P-256"
+    // Truncated / trailing-garbage / non-base64 pins.
+    assert saml_idp_key_from_certificate_b64(
+        SAML_IDP_CERT_B64[0..200]) is .Err(_)
+    assert saml_idp_key_from_spki_b64(
+        "${SAML_IDP_SPKI_B64}AAAA") is .Err(_)
+    assert saml_idp_key_from_spki_b64("not base64!") is .Err(_)
+    assert saml_idp_key_from_certificate_b64("") is .Err(_)
+    // Weak or malformed hand-built pinned keys are refused at
+    // verification time, before any signature oracle.
+    let weak_rsa = saml_idp_key_rsa(wa_hex("c34f"), wa_hex("010001"))
+    assert verify_saml_response_signed(SAML_DOC_ASSERT_RSA,
+        saml_sp(), saml_idp(), weak_rsa, saml_pending(),
+        NOW + 60, 60) is .Err(m) && m.contains("RSA modulus")
+    let even_exp = saml_idp_key_rsa(wa_hex(RSA_N_HEX), wa_hex("010000"))
+    assert verify_saml_response_signed(SAML_DOC_ASSERT_RSA,
+        saml_sp(), saml_idp(), even_exp, saml_pending(),
+        NOW + 60, 60) is .Err(m) && m.contains("exponent")
+    let off_curve = saml_idp_key_ec("P-256",
+        wa_hex("0000000000000000000000000000000000000000000000000000000000000001"),
+        wa_hex("0000000000000000000000000000000000000000000000000000000000000001"))
+    assert verify_saml_response_signed(SAML_DOC_ASSERT_EC,
+        saml_sp(), saml_idp(), off_curve, saml_pending(),
+        NOW + 60, 60) is .Err(m) && m.contains("EC public key")
+    let bad_curve = saml_idp_key_ec("P-224",
+        wa_hex(P256_X_HEX), wa_hex(P256_Y_HEX))
+    assert verify_saml_response_signed(SAML_DOC_ASSERT_EC,
+        saml_sp(), saml_idp(), bad_curve, saml_pending(),
+        NOW + 60, 60) is .Err(m) && m.contains("EC public key")
+}
+
+test "saml signature algorithm and reference adversarial" {
+    let key = saml_idp_key_rsa(wa_hex(RSA_N_HEX), wa_hex("010001"))
+    // Weak / unknown signature and digest methods.
+    for bad in [
+        SAML_DOC_ASSERT_RSA.replace(
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            "http://www.w3.org/2000/09/xmldsig#rsa-sha1"),
+        SAML_DOC_ASSERT_RSA.replace(
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            "http://www.w3.org/2000/09/xmldsig#hmac-sha1"),
+        SAML_DOC_ASSERT_RSA.replace(
+            "http://www.w3.org/2001/04/xmlenc#sha256",
+            "http://www.w3.org/2001/04/xmlenc#sha512"),
+        SAML_DOC_ASSERT_RSA.replace(
+            "URI=\"#_assert1\"", "URI=\"\""),
+        SAML_DOC_ASSERT_RSA.replace(
+            "URI=\"#_assert1\"", "URI=\"https://evil.example.com/x\""),
+        SAML_DOC_ASSERT_RSA.replace(
+            "URI=\"#_assert1\"", "URI=\"#_assert1 #_resp1\""),
+        SAML_DOC_ASSERT_RSA.replace(
+            "http://www.w3.org/2000/09/xmldsig#enveloped-signature",
+            "http://www.w3.org/TR/1999/REC-xpath-19991116"),
+    ] {
+        assert verify_saml_response_signed(bad, saml_sp(), saml_idp(),
+            key, saml_pending(), NOW + 60, 60) is .Err(_)
+    }
+    // Double Signature on the assertion.
+    let double_sig = SAML_DOC_ASSERT_RSA.replace(
+        "</ds:Signature><saml:Subject>",
+        "</ds:Signature><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo/></ds:Signature><saml:Subject>")
+    assert verify_saml_response_signed(double_sig, saml_sp(),
+        saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(_)
+    // Destination / audience tamper on a response-signed doc:
+    // both are inside the signed Response, digest must fail
+    // before any profile detail is revealed.
+    let dest_tamper = SAML_DOC_RESP_RSA.replace(
+        "Destination=\"https://app.example.com/saml/acs\"",
+        "Destination=\"https://evil.example.com/acs\"")
+    assert verify_saml_response_signed(dest_tamper, saml_sp(),
+        saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("digest") && !m.contains("Destination")
+    let irt_tamper = SAML_DOC_RESP_RSA.replace(
+        "InResponseTo=\"_req12345678\"><saml:Issuer>",
+        "InResponseTo=\"_other99999\"><saml:Issuer>")
+    assert verify_saml_response_signed(irt_tamper, saml_sp(),
+        saml_idp(), key, saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("digest")
+}
